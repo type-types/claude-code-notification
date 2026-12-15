@@ -8,6 +8,7 @@ contextBridge.exposeInMainWorld('api', {
   setY: (map) => ipcRenderer.send('set-card-y', map),
   setCtrlY: (y) => ipcRenderer.send('set-ctrl-y', y),
   setOpacity: (v) => ipcRenderer.send('set-opacity', v),
+  openSettings: () => ipcRenderer.send('open-settings'),
   mouseCapture: (on) => ipcRenderer.send('mouse-capture', on),
   diag: (tag, event, data) => ipcRenderer.send('diag', tag, event, data),
 });

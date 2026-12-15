@@ -50,7 +50,7 @@ app.whenReady().then(async () => {
     show: false,
     width: 272,
     height: 700,
-    webPreferences: { preload: path.join(__dirname, '..', 'src', 'preload', 'dock.js') },
+    webPreferences: { backgroundThrottling: false, preload: path.join(__dirname, '..', 'src', 'preload', 'dock.js') },
   });
   win.webContents.on('console-message', (_event, _level, message) => errors.push(message));
   await win.loadFile(path.join(__dirname, '..', 'src', 'renderer', 'dock', 'dock.html'));

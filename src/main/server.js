@@ -1,4 +1,5 @@
 const http = require('http');
+const diag = require('./diag');
 
 const BODY_LIMIT = 262144;
 
@@ -10,19 +11,27 @@ function startServer(port, onEvent, onState) {
       let body = '';
       req.on('data', (chunk) => {
         body += chunk;
-        if (body.length > BODY_LIMIT) req.destroy();
+        if (body.length > BODY_LIMIT) {
+          diag.changed('server', 'event rejected', 'body_limit', 'body_limit', { reason: 'body_limit', limit: BODY_LIMIT });
+          req.destroy();
+        }
       });
       req.on('end', () => {
+        let stage = 'parse';
         try {
           const evt = JSON.parse(body);
+          stage = 'normalize';
           if (!evt.type) evt.type = url.searchParams.get('type') || '';
           // 어느 에이전트의 hook인지. 옛 hook 등록(인자 없음)은 claude로 본다
           if (!evt.agent) evt.agent = url.searchParams.get('agent') || 'claude';
           if (req.headers['x-term-program']) evt.term_program = req.headers['x-term-program'];
           if (req.headers['x-bundle-id']) evt.bundle_id = req.headers['x-bundle-id'];
+          stage = 'dispatch';
           onEvent(evt);
         } catch (e) {
-          console.error('[server] bad payload: ' + e.message);
+          const reason = stage === 'parse' ? 'invalid_json' : stage === 'normalize' ? 'invalid_event' : 'event_handler_error';
+          diag.log('server', 'event rejected', { reason,
+            name: e.name, bytes: Buffer.byteLength(body) });
         }
         res.writeHead(204);
         res.end();
@@ -41,9 +50,9 @@ function startServer(port, onEvent, onState) {
     }
   });
   srv.listen(port, '127.0.0.1', () => {
-    console.log('[server] listening on 127.0.0.1:' + port);
+    diag.log('server', 'listening', { port: srv.address().port });
   });
-  srv.on('error', (e) => console.error('[server] ' + e.message));
+  srv.on('error', (e) => diag.log('server', 'error', { code: e.code || e.name }));
   return srv;
 }
 

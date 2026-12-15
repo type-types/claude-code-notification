@@ -38,7 +38,7 @@ function append(file, payload) {
 
 test.after(() => fs.rmSync(tempHome, { recursive: true, force: true }));
 
-test('desktop threads become cards from the rollout file, CLI threads are ignored', (t) => {
+test('desktop threads become cards from the rollout file, CLI threads are ignored', async (t) => {
   const sessions = new Sessions(new Config(), { send() {} });
   const alerts = [];
   sessions.on('alert', (kind) => alerts.push(kind));
@@ -52,7 +52,7 @@ test('desktop threads become cards from the rollout file, CLI threads are ignore
   rollout('cli', 'codex-tui', '/work/cli-project', 'thread-2');
   append(desktop, { type: 'task_started', turn_id: 't1', started_at: Math.floor(Date.now() / 1000) - 30 });
 
-  watcher.poll(true);
+  await watcher.poll(true);
   assert.equal(sessions.map.size, 1, 'only the desktop thread has a card');
   const s = [...sessions.map.values()][0];
   assert.equal(s.agent, 'codex');
@@ -63,18 +63,18 @@ test('desktop threads become cards from the rollout file, CLI threads are ignore
   assert.deepEqual(alerts, [], 'initial scan is silent');
 
   append(desktop, { type: 'task_complete', turn_id: 't1', last_agent_message: 'done' });
-  watcher.poll(false);
+  await watcher.poll(false);
   assert.equal(s.alert && s.alert.kind, 'done');
   assert.deepEqual(alerts, ['done']);
   assert.match(s.alert.desc, /소요/);
 
   append(desktop, { type: 'task_started', turn_id: 't2', started_at: Math.floor(Date.now() / 1000) });
-  watcher.poll(false);
+  await watcher.poll(false);
   assert.equal(s.alert, null, 'new turn resolves the done alert');
   assert.ok(s.turnStart > 0);
 
   append(desktop, { type: 'turn_aborted', turn_id: 't2' });
-  watcher.poll(false);
+  await watcher.poll(false);
   assert.equal(s.turnStart, 0, 'aborted turn is no longer working');
 
   // 프로세스 스캔은 데스크톱 카드를 건드리지 않는다
@@ -83,13 +83,13 @@ test('desktop threads become cards from the rollout file, CLI threads are ignore
 
   // 기록이 사라지면(보관) 카드도 사라진다
   fs.rmSync(desktop);
-  watcher.poll(false);
+  await watcher.poll(false);
   assert.equal(sessions.map.size, 0);
 });
 
 // codex 0.159 multi_agent v2 실측 (2026-10-01): 서브에이전트 스레드도 rollout 파일을
 // 따로 쓰고 originator와 cwd가 부모와 같다. 카드와 완료 알림은 부모 스레드만 낸다
-test('subagent threads of a desktop thread do not become cards or alerts', (t) => {
+test('subagent threads of a desktop thread do not become cards or alerts', async (t) => {
   const sessions = new Sessions(new Config(), { send() {} });
   const alerts = [];
   sessions.on('alert', (kind) => alerts.push(kind));
@@ -104,7 +104,7 @@ test('subagent threads of a desktop thread do not become cards or alerts', (t) =
     source: 'vscode',
     thread_source: 'user',
   });
-  watcher.poll(true);
+  await watcher.poll(true);
   assert.equal(sessions.map.size, 1);
 
   // 실측 형태: 세 표식이 모두 있고 session_id는 루트 스레드 id
@@ -119,14 +119,14 @@ test('subagent threads of a desktop thread do not become cards or alerts', (t) =
   rollout('sub-c', 'codex_work_desktop', cwd, 'sub-c', { parent_thread_id: 'root-1' });
   append(subB, { type: 'task_started', turn_id: 's1', started_at: Math.floor(Date.now() / 1000) });
   append(subB, { type: 'task_complete', turn_id: 's1', last_agent_message: 'done' });
-  watcher.poll(false);
+  await watcher.poll(false);
   assert.equal(sessions.map.size, 1, 'subagent files add no cards');
   assert.deepEqual(alerts, [], 'subagent completion makes no alert');
 
   // 부모 스레드의 턴은 그대로 카드에 반영된다
   append(parent, { type: 'task_started', turn_id: 'p1', started_at: Math.floor(Date.now() / 1000) });
   append(parent, { type: 'task_complete', turn_id: 'p1', last_agent_message: 'done' });
-  watcher.poll(false);
+  await watcher.poll(false);
   const s = [...sessions.map.values()][0];
   assert.equal(s.sessionId, 'root-1');
   assert.equal(s.alert && s.alert.kind, 'done');

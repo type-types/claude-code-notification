@@ -237,7 +237,36 @@
   #ctrl.usageWarn #toggle {
     color: #c03020;
   }
-  /* 투명도 슬라이더: 얇은 트랙과 작은 막대형 손잡이 */
+  /* 투명도 슬라이더: 얇은 트랙과 원형 손잡이 */
+  #ctrlTools {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 20px;
+  }
+  #settings {
+    flex: 0 0 20px;
+    width: 20px;
+    height: 20px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 2px;
+    border: 0;
+    border-radius: 5px;
+    background: transparent;
+    color: rgba(0, 0, 0, 0.45);
+    cursor: pointer;
+    transition: background 0.15s, color 0.15s;
+  }
+  #settings:hover {
+    background: rgba(0, 0, 0, 0.05);
+    color: rgba(0, 0, 0, 0.7);
+  }
+  #settings:focus-visible, #op:focus-visible {
+    outline: 2px solid #0a60c2;
+    outline-offset: 2px;
+  }
   #op {
     -webkit-appearance: none;
     flex: 1;
@@ -249,9 +278,9 @@
   }
   #op::-webkit-slider-thumb {
     -webkit-appearance: none;
-    width: 5px;
-    height: 13px;
-    border-radius: 3px;
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
     background: #0a60c2;
   }
   /* 카드: 각자 저장된 세로 위치(top)에 자유 배치된다. 평소에는 오른쪽으로
@@ -326,6 +355,21 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+  .thread-title {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    overflow: hidden;
+    overflow-wrap: anywhere;
+    margin-top: 4px;
+    font-size: 10.5px;
+    line-height: 1.35;
+    text-align: center;
+    color: #48484c;
+  }
+  .thread-title:empty {
+    display: none;
   }
   /* 알림 내용은 display 토글 대신 max-height 전환으로 나타나고 사라져서,
      알림이 뜨고 닫힐 때 카드 높이가 부드럽게 늘고 준다.
@@ -487,6 +531,7 @@
   }
   /* 글자들을 틴트 오버레이 위 페인트 순서로 올린다 */
   .card .name,
+  .card .thread-title,
   .card .msg,
   .card .desc,
   .card .err {
@@ -524,7 +569,15 @@
   <div id="ctrl">
     <div id="toggle" title="모두 펼치기"><span id="tArrow">‹</span><span id="tPct"></span></div>
     <div id="ctrlBody">
-      <input id="op" type="range" min="20" max="100" step="1" value="100" title="투명도">
+      <div id="ctrlTools">
+        <input id="op" type="range" min="20" max="100" step="1" value="100" title="투명도" aria-label="투명도">
+        <button id="settings" type="button" title="설정" aria-label="설정 열기">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M10.2 3.5h3.6l.6 2.4 1.7 1 2.4-.7 1.8 3.1-1.8 1.7v2l1.8 1.7-1.8 3.1-2.4-.7-1.7 1-.6 2.4h-3.6l-.6-2.4-1.7-1-2.4.7-1.8-3.1 1.8-1.7v-2l-1.8-1.7 1.8-3.1 2.4.7 1.7-1 .6-2.4Z"/>
+            <circle cx="12" cy="12" r="3.2"/>
+          </svg>
+        </button>
+      </div>
       <div id="usage"></div>
     </div>
   </div>
@@ -534,8 +587,10 @@
   const tArrow = document.getElementById('tArrow');
   const tPct = document.getElementById('tPct');
   const opSlider = document.getElementById('op');
+  const settingsButton = document.getElementById('settings');
   const usageEl = document.getElementById('usage');
   const cards = new Map();
+  let lastLayoutIssue = '';
   const GAP = 6;
   // 도크 위쪽 여백: 패널의 기본 위치이자 패널과 카드가 올라갈 수 있는 상한
   const TOP = 14;
@@ -626,6 +681,14 @@
       // 로그 실패는 무시
     }
   }
+
+  window.addEventListener('error', (event) => diag('renderer', 'error', {
+    name: event.error?.name || 'Error', file: String(event.filename || '').split('/').pop(),
+    line: event.lineno, column: event.colno,
+  }));
+  window.addEventListener('unhandledrejection', (event) => diag('renderer', 'unhandled rejection', {
+    name: event.reason?.name || typeof event.reason,
+  }));
 
   // transform 행렬에서 translateX를 읽는다 (애니메이션 중 실제 위치)
   function translateX(el) {
@@ -971,6 +1034,9 @@
     window.api.setOpacity(opacity);
     applyGlobalOpacity();
   });
+  opSlider.addEventListener('change', () => diag('interaction', 'opacity changed', { value: opacity }));
+
+  settingsButton.addEventListener('click', () => window.api.openSettings());
 
   // 화면 표시용 배치: 카드와 패널은 저장 위치(baseY)를 그대로 쓴다. 알림으로
   // 카드가 제자리에서 커져 아래 항목과 겹치면 화면에서만 아래로 밀고, 그래서
@@ -994,6 +1060,20 @@
     items.forEach((o, i) => {
       o.el.style.top = ys[i] + 'px';
     });
+    if (!drag) verifyLayout(items, ys);
+  }
+
+  function verifyLayout(items, ys) {
+    const boxes = items.map((o, i) => ({ key: o.ctrl ? 'control' : o.key,
+      top: ys[i], bottom: ys[i] + o.el.offsetHeight }));
+    const overflow = boxes.filter((b) => b.top < TOP - 1 || b.bottom > bottomLimit() + 1);
+    const overlaps = boxes.slice(1).filter((b, i) => b.top < boxes[i].bottom + GAP - 1)
+      .map((b) => b.key);
+    const signature = overflow.length || overlaps.length ? JSON.stringify([overflow.map((b) => b.key), overlaps]) : '';
+    if (signature === lastLayoutIssue) return;
+    if (signature) diag('layout', 'bounds issue', { height: document.documentElement.clientHeight, overflow, overlaps });
+    else diag('layout', 'recovered', { count: boxes.length });
+    lastLayoutIssue = signature;
   }
 
   // 위에서부터 순서대로 자리를 보장한다: 위쪽 여백(TOP)부터 시작해 앞 항목과
@@ -1093,13 +1173,14 @@
     el.dataset.key = key;
     el.innerHTML =
       '<div class="spin"></div>' +
-      '<div class="name"></div><div class="msg"></div>' +
+      '<div class="name"></div><div class="thread-title"></div><div class="msg"></div>' +
       '<div class="desc"></div><div class="err"></div>' +
       '<div class="x" title="알림만 닫기 (창 전환 없음)">✕</div>';
     const c = {
       el,
       key,
       name: el.querySelector('.name'),
+      threadTitle: el.querySelector('.thread-title'),
       msg: el.querySelector('.msg'),
       desc: el.querySelector('.desc'),
       err: el.querySelector('.err'),
@@ -1148,6 +1229,7 @@
   // 따라잡는다. 화면 밖까지도 따라가며, 다른 항목은 놓기 전까지 움직이지 않고
   // 놓는 순간 resolveDrop이 창 안으로 되돌리고 밀어낸다.
   function startDrag(item, offsetY, clientY) {
+    diag('interaction', 'drag started', { key: item.ctrl ? 'control' : item.key, y: item.baseY });
     drag = { item, offsetY, lastY: clientY, down: clientY > down.y, pivot: null };
     item.el.classList.add('dragging');
     item.el.style.top = clientY - offsetY + 'px';
@@ -1175,17 +1257,20 @@
     const item = drag.item;
     const pivot = drag.pivot;
     const y = parseFloat(item.el.style.top);
+    const fromY = item.baseY;
     item.el.classList.remove('dragging');
     drag = null;
     if (!item.ctrl) applyOut(item);
     resolveDrop(item, isFinite(y) ? y : TOP, pivot);
+    diag('interaction', 'drag dropped', { key: item.ctrl ? 'control' : item.key,
+      fromY, requestedY: y, finalY: item.baseY });
   }
 
-  // 패널 드래그: 슬라이더를 제외한 어디를 잡아도 된다. 클릭(토글)과의 구분은
+  // 패널 드래그: 슬라이더와 설정 버튼 바깥을 잡는다. 클릭(토글)과의 구분은
   // 카드와 같은 6px 규칙이고, 끌다 놓은 뒤 따라오는 click은 토글이 무시한다
   ctrl.addEventListener('mousedown', (e) => {
     ctrlDragged = false;
-    if (e.button !== 0 || e.target === opSlider) return;
+    if (e.button !== 0 || e.target.closest('input, button')) return;
     down = { item: ctrlItem, y: e.clientY, offsetY: e.clientY - ctrl.getBoundingClientRect().top };
   });
 
@@ -1214,6 +1299,7 @@
       // 알림 카드를 클릭하면 알림이 해소되면서 카드가 바로 안으로 들어간다
       const c = down.item;
       if (c.state && c.state.alert) c.suppressHover = true;
+      diag('card', 'focus requested', { key: c.key, hadAlert: !!c.state?.alert, reasons: computeOut(c) });
       window.api.focus(c.key);
     }
     down = null;
@@ -1249,6 +1335,8 @@
 
     const seen = new Set();
     const fresh = [];
+    const added = [];
+    const removed = [];
     for (const s of list) {
       const key = s.key || s.cwd;
       seen.add(key);
@@ -1260,14 +1348,21 @@
         document.body.appendChild(c.el);
         cardResizeObserver.observe(c.el);
         isNew = true;
+        added.push(key);
       }
       const hadAlert = !!(c.state && c.state.alert);
+      const titleChanged = (c.state?.threadTitle || '') !== (s.threadTitle || '');
       c.state = s;
       // 막 드랍해서 저장이 도는 중인 카드는 옛 y가 덮지 않게 잠시 보호한다
       if (s.y != null && Date.now() - c.movedAt > 2000) c.baseY = s.y;
       c.name.textContent = s.name || '';
+      c.threadTitle.textContent = s.threadTitle || '';
+      c.threadTitle.title = s.threadTitle || '';
+      if (titleChanged) diag('renderer', 'title rendered',
+        { key, hasTitle: !!s.threadTitle, length: (s.threadTitle || '').length });
       c.name.title =
         (s.agent === 'codex' ? (s.desktop ? 'Codex 앱' : 'Codex') : 'Claude Code') + '  ' + s.cwd +
+        (s.threadTitle ? '\n대화: ' + s.threadTitle : '') +
         (s.origin ? '\n출처: ' + s.origin : '') + '\n클릭하면 해당 창이 열립니다';
       c.el.classList.toggle('codex', s.agent === 'codex');
       if (s.alert) {
@@ -1291,7 +1386,7 @@
       }
       c.err.textContent = s.err || '';
       // 크기에 영향을 주는 값이 바뀐 카드만 전환 뒤 settle 대상이 된다
-      const sig = [s.name, s.agent, !!s.alert, s.alert ? s.message : '', s.alert ? s.desc : '', s.err]
+      const sig = [s.name, s.threadTitle, s.agent, !!s.alert, s.alert ? s.message : '', s.alert ? s.desc : '', s.err]
         .join('\u0000');
       if (sig !== c.sig) {
         c.sig = sig;
@@ -1320,6 +1415,7 @@
         cardResizeObserver.unobserve(c.el);
         c.el.remove();
         cards.delete(key);
+        removed.push(key);
       }
     }
     // 위치가 없는 새 카드는 기존 항목들(패널 포함) 아래 빈자리에 차례로 배치하고
@@ -1342,6 +1438,8 @@
       saveMoved(seq, oldY);
     }
     layout();
+    if (added.length || removed.length) diag('renderer', 'cards rendered',
+      { added, removed, count: cards.size, withTitle: list.filter((s) => !!s.threadTitle).length });
     // 전환이 끝난 뒤 최종 크기로 접힘 거리와 배치를 확정한다
     scheduleSettle();
   });

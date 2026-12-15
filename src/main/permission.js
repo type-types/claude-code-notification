@@ -85,4 +85,12 @@ function activateApp(bundleId, cb) {
   });
 }
 
-module.exports = { focus, activateApp, frontWindow };
+function openCodexThread(threadId, cb) {
+  if (typeof threadId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(threadId)) {
+    return cb('INVALID_THREAD_ID');
+  }
+  execFile('/usr/bin/open', ['-b', 'com.openai.codex', 'codex://threads/' + threadId],
+    { timeout: 8000 }, (err) => cb(err ? 'ERROR' : 'OPEN_REQUESTED'));
+}
+
+module.exports = { focus, activateApp, frontWindow, openCodexThread };

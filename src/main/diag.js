@@ -1,6 +1,7 @@
 const { app } = require('electron');
 const fs = require('fs');
 const path = require('path');
+const { randomUUID } = require('crypto');
 
 // 진단 로그. 패키징된 앱은 콘솔이 보이지 않으므로, 재현이 드문 문제(접기
 // 버튼이 듣지 않는 현상 등)의 단서를 파일로 남긴다. renderer는 IPC 'diag'로,
@@ -9,6 +10,9 @@ const path = require('path');
 const MAX_BYTES = 512 * 1024;
 
 let file = '';
+const runId = randomUUID();
+const decisions = new Map();
+const MAX_DECISIONS = 1024;
 
 function init() {
   try {
@@ -16,7 +20,8 @@ function init() {
   } catch (e) {
     file = '';
   }
-  log('app', 'start', { version: app.getVersion(), electron: process.versions.electron });
+  log('app', 'start', { version: app.getVersion(), electron: process.versions.electron,
+    logPath: file, maxBytes: MAX_BYTES, retainedFiles: 2 });
 }
 
 function rotate() {
@@ -31,9 +36,11 @@ function rotate() {
 
 // tag: 어느 부품(ctrl, card, usage ...), event: 무슨 일, data: 부가 정보(JSON)
 function log(tag, event, data) {
+  const payload = Object.assign({},
+    data && typeof data === 'object' && !Array.isArray(data) ? data : { data }, { runId, pid: process.pid });
   const line =
     new Date().toISOString() + ' [' + tag + '] ' + event +
-    (data === undefined ? '' : ' ' + safeJson(data));
+    ' ' + safeJson(payload);
   console.log('[diag] ' + line);
   if (!file) return;
   try {
@@ -42,6 +49,16 @@ function log(tag, event, data) {
   } catch (e) {
     // 로그 실패는 앱 동작에 영향을 주지 않는다
   }
+}
+
+function changed(tag, event, key, state, data) {
+  const cacheKey = tag + '\0' + event + '\0' + key;
+  const signature = safeJson(state);
+  if (decisions.has(cacheKey) && decisions.get(cacheKey) === signature) return;
+  decisions.delete(cacheKey);
+  decisions.set(cacheKey, signature);
+  if (decisions.size > MAX_DECISIONS) decisions.delete(decisions.keys().next().value);
+  log(tag, event, data);
 }
 
 function safeJson(v) {
@@ -56,4 +73,8 @@ function path_() {
   return file;
 }
 
-module.exports = { init, log, path: path_ };
+function context() {
+  return { runId, pid: process.pid, logPath: file, maxBytes: MAX_BYTES, retainedFiles: 2 };
+}
+
+module.exports = { init, log, changed, context, path: path_ };

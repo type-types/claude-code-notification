@@ -1,4 +1,4 @@
-const { app, ipcMain, Menu, Tray, nativeImage, systemPreferences } = require('electron');
+const { app, ipcMain, Menu, systemPreferences } = require('electron');
 const path = require('path');
 const os = require('os');
 const Config = require('./config');
@@ -13,12 +13,11 @@ const Usage = require('./usage');
 const { frontSessionKeys } = require('./front');
 const CodexRollouts = require('./codexapp');
 const diag = require('./diag');
+const Settings = require('./settings');
 
 if (!app.requestSingleInstanceLock()) {
   app.quit();
 }
-
-let tray = null;
 
 app.whenReady().then(() => {
   if (app.dock) app.dock.hide();
@@ -30,6 +29,8 @@ app.whenReady().then(() => {
   const dock = new Dock();
   dock.create();
   const sessions = new Sessions(cfg, dock);
+  const codexRollouts = new CodexRollouts(sessions);
+  codexRollouts.start();
 
   sessions.on('alert', (kind) => {
     sound.play();
@@ -57,7 +58,8 @@ app.whenReady().then(() => {
     cfg.get('port'),
     (evt) => {
       if (evt.type === 'statusline') usage.ingest(evt);
-      else sessions.handleEvent(evt);
+      else if (evt.agent === 'codex') codexRollouts.handleHook(evt);
+      else sessions.handleEvent({ ...evt, event_source: 'hook' });
     },
     () => ({
       sessions: [...sessions.map.values()].map((s) => ({
@@ -65,6 +67,7 @@ app.whenReady().then(() => {
         agent: s.agent,
         cwd: s.cwd,
         sessionId: s.sessionId,
+        threadTitle: s.threadTitle || '',
         idleMin: Math.round((Date.now() - s.lastEvent) / 60000),
         desktop: !!s.desktop,
         scanSeen: !!s.scanSeen,
@@ -75,21 +78,22 @@ app.whenReady().then(() => {
       usage: usage.limits,
       usageAt: usage.at,
       diagLog: diag.path(),
+      diagnostics: { log: diag.context(), codex: codexRollouts.diagnostics() },
     })
   );
   new Scanner(sessions).start();
-  // Codex 데스크톱 앱 스레드는 프로세스가 아니라 세션 기록 파일로 감지한다
-  new CodexRollouts(sessions).start();
   startFrontWatch(sessions);
   setupIpc(sessions, dock);
-  setupTray(cfg, border, sessions);
+  new Settings(cfg, border, sessions, dock);
 
   const trusted = systemPreferences.isTrustedAccessibilityClient(false);
-  console.log('[app] accessibility trusted: ' + trusted);
+  diag.log('app', 'accessibility status', { trusted });
 });
 
+app.on('before-quit', () => diag.log('app', 'quit', { uptimeSeconds: Math.round(process.uptime()) }));
+
 app.on('window-all-closed', () => {
-  // 위젯이 모두 닫혀도 메뉴바에 상주한다
+  // 설정 창을 닫아도 알림 감시를 계속한다
 });
 
 // 전역 단축키(Option+Enter, Option+Esc)는 2026-07-14에 제거했다.
@@ -123,7 +127,7 @@ function pollFront(sessions) {
         a.wasFront = isFront;
       } else if (!a.wasFront && isFront) {
         console.log('[frontwatch] window focused, resolving ' + s.key);
-        sessions.resolveAlert(s);
+        sessions.resolveAlert(s, 'front_window');
       } else {
         a.wasFront = isFront;
       }
@@ -175,13 +179,26 @@ function killSession(sessions, s) {
           console.error('[kill] ppid ' + p.ppid + ': ' + err.message);
         }
       }
-      if (sessions.map.has(s.key)) sessions.remove(s.key);
+      if (sessions.map.has(s.key)) sessions.remove(s.key, 'session_terminated');
     }, 800);
   });
 }
 
 function focusSession(sessions, s) {
+  const started = Date.now();
+  const resultLog = (strategy, result) => diag.log('interaction', 'focus result',
+    { key: s.key, id: s.sessionId, strategy, result, durationMs: Date.now() - started });
+  diag.log('interaction', 'focus requested', { key: s.key, id: s.sessionId, hasOrigin: !!s.origin });
   const o = s.origin || {};
+  if (s.agent === 'codex' && o.bundleId === 'com.openai.codex') {
+    permission.openCodexThread(s.sessionId, (result) => {
+      resultLog('codex_thread', result);
+      if (result !== 'OPEN_REQUESTED' && sessions.map.get(s.key) === s) {
+        sessions.setError(s, '대화를 열 수 없음');
+      }
+    });
+    return;
+  }
   const isVscode =
     (!o.termProgram && !o.bundleId) ||
     o.termProgram === 'vscode' ||
@@ -189,20 +206,21 @@ function focusSession(sessions, s) {
   if (!isVscode && o.bundleId) {
     // VSC가 아닌 출처(Claude 앱, iTerm 등)는 해당 앱을 앞으로 가져온다
     permission.activateApp(o.bundleId, (result) => {
-      console.log('[focus] ' + s.cwd + ' app ' + o.bundleId + ' -> ' + result);
+      resultLog('activate_app', result);
     });
     return;
   }
   if (!systemPreferences.isTrustedAccessibilityClient(true)) {
+    resultLog('match_window', 'accessibility_denied');
     sessions.setError(s, '손쉬운 사용 권한 필요');
     return;
   }
   permission.focus(titleCandidates(s.cwd), (result) => {
-    console.log('[focus] ' + s.key + ' -> ' + result);
+    resultLog('match_window', result);
     if (result !== 'OK' && sessions.map.has(s.key)) {
       if (o.termProgram === 'vscode') {
         // 제목 매칭 실패 시 VSC 앱이라도 앞으로 가져온다
-        permission.activateApp(o.bundleId || 'com.microsoft.VSCode');
+        permission.activateApp(o.bundleId || 'com.microsoft.VSCode', (result) => resultLog('fallback_activate_app', result));
       } else {
         sessions.setError(s, '창을 찾을 수 없음');
       }
@@ -215,9 +233,10 @@ function setupIpc(sessions, dock) {
   ipcMain.on('focus', (e, key) => {
     const s = sessions.map.get(key);
     if (!s) return;
+    diag.log('interaction', 'card clicked', { key, id: s.sessionId, hadAlert: !!s.alert });
     // 카드를 클릭했다는 것은 알림을 확인했다는 뜻이므로 함께 해소한다.
     // x 버튼은 이 동작으로 대체되어 제거했다.
-    if (s.alert) sessions.resolveAlert(s);
+    if (s.alert) sessions.resolveAlert(s, 'card_click');
     focusSession(sessions, s);
   });
 
@@ -225,7 +244,8 @@ function setupIpc(sessions, dock) {
   ipcMain.on('dismiss', (e, key) => {
     const s = sessions.map.get(key);
     if (!s) return;
-    sessions.resolveAlert(s);
+    diag.log('interaction', 'dismiss clicked', { key, id: s.sessionId, hadAlert: !!s.alert });
+    sessions.resolveAlert(s, 'dismiss_click');
   });
 
   ipcMain.on('set-card-y', (e, map) => {
@@ -252,10 +272,11 @@ function setupIpc(sessions, dock) {
   ipcMain.on('widget-menu', (e, key) => {
     const s = sessions.map.get(key);
     if (!s) return;
+    diag.log('interaction', 'card menu opened', { key, id: s.sessionId, canTerminate: !s.desktop });
     Menu.buildFromTemplate([
       { label: (s.agent === 'codex' ? 'Codex  ' : 'Claude  ') + s.cwd, enabled: false },
       { type: 'separator' },
-      { label: '카드 닫기', click: () => sessions.remove(s.key) },
+      { label: '카드 닫기', click: () => sessions.remove(s.key, 'user_closed_card') },
       {
         label: s.desktop ? '세션 종료 (앱 스레드는 앱에서 닫기)' : '세션 종료 (터미널 닫기)',
         enabled: !s.desktop,
@@ -263,37 +284,4 @@ function setupIpc(sessions, dock) {
       },
     ]).popup({ window: dock.win });
   });
-}
-
-function setupTray(cfg, border, sessions) {
-  tray = new Tray(nativeImage.createEmpty());
-  tray.setTitle('🔔');
-  tray.setToolTip('Claude Code / Codex 알림 오버레이');
-  tray.setContextMenu(
-    Menu.buildFromTemplate([
-      {
-        label: '음소거',
-        type: 'checkbox',
-        checked: cfg.get('muted'),
-        click: (item) => cfg.set('muted', item.checked),
-      },
-      {
-        label: '상시 글로우',
-        type: 'checkbox',
-        checked: cfg.get('idleGlow'),
-        click: (item) => {
-          cfg.set('idleGlow', item.checked);
-          border.setPending(sessions.pendingCount());
-        },
-      },
-      {
-        label: '로그인 시 자동 시작',
-        type: 'checkbox',
-        checked: app.getLoginItemSettings().openAtLogin,
-        click: (item) => app.setLoginItemSettings({ openAtLogin: item.checked }),
-      },
-      { type: 'separator' },
-      { label: '종료', click: () => app.quit() },
-    ])
-  );
 }

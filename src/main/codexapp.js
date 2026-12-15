@@ -1,6 +1,8 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { execFile } = require('child_process');
+const { promisify } = require('util');
 const diag = require('./diag');
 const { sessionIdKey } = require('./sessions');
 
@@ -26,7 +28,9 @@ const { sessionIdKey } = require('./sessions');
 // 파일 이벤트를 세션 이벤트로 바꿔 Sessions.handleEvent로 흘려보내므로 카드
 // 상태 규칙(작업 중, 완료, 해소)은 hook 경로와 같다. 카드 클릭은 origin의
 // bundle id로 Codex 앱을 앞으로 가져온다.
-const SESSIONS_DIR = path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'sessions');
+const CODEX_HOME = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
+const SESSIONS_DIR = path.join(CODEX_HOME, 'sessions');
+const execFileAsync = promisify(execFile);
 const POLL_MS = 5 * 1000;
 const DAY_DIRS = 3;
 // 이 시간 안에 기록이 갱신된 스레드만 살아 있는 세션으로 본다. 앱은 스레드를
@@ -56,11 +60,21 @@ class CodexRollouts {
     this.timer = null;
     this.watcher = null;
     this.watchTimer = 0;
+    this.threads = new Map();
+    this.polling = null;
+    this.hookQueue = Promise.resolve();
+    this.metadata = { status: 'not_read', lastSuccessAt: 0 };
+    this.hooks = { received: 0, accepted: 0, ignored: 0, failed: 0 };
+    this.lastPollAt = 0;
+    this.lastPollMs = 0;
+    this.lastSummaryAt = 0;
+    this.lastSummary = '';
   }
 
   start() {
-    this.poll(true);
+    const ready = this.poll(true);
     this.timer = setInterval(() => this.poll(false), POLL_MS);
+    return ready;
   }
 
   stop() {
@@ -84,7 +98,8 @@ class CodexRollouts {
         this.watchTimer = setTimeout(() => this.poll(false), 500);
       });
       watcher.on('error', (e) => {
-        console.error('[codexapp] watch: ' + e.message);
+        diag.changed('codexapp', 'watch status', 'watcher', e.code || e.name,
+          { status: 'failed', code: e.code || e.name });
         if (this.watcher === watcher) this.watcher = null;
         try {
           watcher.close();
@@ -93,8 +108,10 @@ class CodexRollouts {
         }
       });
       this.watcher = watcher;
+      diag.changed('codexapp', 'watch status', 'watcher', 'ready', { status: 'ready' });
     } catch (e) {
-      console.error('[codexapp] watch: ' + e.message);
+      diag.changed('codexapp', 'watch status', 'watcher', e.code || e.name,
+        { status: 'failed', code: e.code || e.name });
     }
   }
 
@@ -136,29 +153,156 @@ class CodexRollouts {
         }
       }
     }
+    const listed = new Set(out.map((f) => f.file));
+    for (const thread of this.threads.values()) {
+      const file = thread.rollout_path;
+      if (thread.archived || !isDesktop(thread.originator) || !file || listed.has(file)) continue;
+      if (!path.resolve(file).startsWith(SESSIONS_DIR + path.sep)) continue;
+      try {
+        const st = fs.statSync(file);
+        out.push({ file, mtime: st.mtimeMs, size: st.size });
+        listed.add(file);
+      } catch (e) {}
+    }
     return out;
   }
 
+  async readThreads() {
+    try {
+      const names = fs.readdirSync(CODEX_HOME).filter((n) => /^state_\d+\.sqlite$/.test(n));
+      names.sort((a, b) => Number(b.match(/\d+/)[0]) - Number(a.match(/\d+/)[0]));
+      if (!names.length) {
+        this.metadataStatus('unavailable', 'database_missing');
+        return null;
+      }
+      const { stdout } = await execFileAsync('/usr/bin/sqlite3', [
+        '-readonly', '-json', path.join(CODEX_HOME, names[0]),
+        "SELECT id, name, cwd, originator, archived, rollout_path FROM threads WHERE thread_source = 'user';",
+      ], { timeout: 2000, maxBuffer: 4 * 1024 * 1024 });
+      const threads = new Map(JSON.parse(stdout || '[]').map((t) => [t.id, t]));
+      this.metadataStatus('available', '', names[0]);
+      return threads;
+    } catch (e) {
+      // 일시적으로 메타데이터를 못 읽으면 마지막 제목과 rollout 감지를 유지한다.
+      const detail = String(e.stderr || '').trim().slice(0, 300);
+      this.metadataStatus('unavailable', e.killed ? 'query_timeout' : detail ? 'sqlite_error' : String(e.code || e.name),
+        undefined, detail);
+      return null;
+    }
+  }
+
   poll(initial) {
+    if (this.polling) return this.polling;
+    const started = Date.now();
+    this.polling = this.readThreads().then((threads) => {
+      if (threads) this.threads = threads;
+      this.scanFiles(initial);
+      for (const s of this.sessions.map.values()) {
+        if (s.agent !== 'codex') continue;
+        const thread = this.threads.get(s.sessionId);
+        if (thread) this.sessions.setTitle(s.key, thread.name);
+      }
+      this.lastPollAt = Date.now();
+      this.lastPollMs = this.lastPollAt - started;
+      const summary = { storedThreads: this.threads.size, ...this.fileCounts,
+        cards: this.sessions.map.size, hooks: { ...this.hooks }, metadata: this.metadata.status };
+      const signature = JSON.stringify(summary);
+      if (signature !== this.lastSummary && (!this.lastSummaryAt || this.lastPollAt - this.lastSummaryAt >= 60000)) {
+        diag.log('codexapp', 'poll summary', { ...summary, durationMs: this.lastPollMs });
+        this.lastSummary = signature;
+        this.lastSummaryAt = this.lastPollAt;
+      }
+    }).finally(() => { this.polling = null; });
+    return this.polling;
+  }
+
+  handleHook(evt) {
+    this.hooks.received++;
+    this.hookQueue = this.hookQueue.then(async () => {
+      const id = evt.session_id;
+      if (!id || isSubagent(evt)) {
+        this.hookDecision(evt, 'ignored', id ? 'subagent' : 'missing_session_id');
+        return false;
+      }
+      let thread = this.threads.get(id);
+      let rollout = [...this.files.values()].find((st) => !st.ignored && st.id === id);
+      if (!thread && !rollout) {
+        await this.poll(false);
+        thread = this.threads.get(id);
+        rollout = [...this.files.values()].find((st) => !st.ignored && st.id === id);
+      }
+      if ((!thread && !rollout) || (thread && thread.archived)) {
+        this.hookDecision(evt, 'ignored', thread?.archived ? 'archived' : 'unrecognized_thread');
+        return false;
+      }
+      const desktop = !!rollout || isDesktop(thread.originator);
+      this.sessions.handleEvent(Object.assign({}, evt, {
+        cwd: thread ? thread.cwd : rollout.cwd,
+        desktop,
+        event_source: 'hook',
+        ...(desktop ? { bundle_id: BUNDLE_ID, term_program: '' } : {}),
+      }));
+      const s = this.sessions.byId.get(sessionIdKey('codex', id));
+      if (s && thread) this.sessions.setTitle(s.key, thread.name);
+      this.hookDecision(evt, 'accepted', thread ? 'stored_user_thread' : 'desktop_rollout');
+      return true;
+    }).catch((e) => {
+      this.hooks.failed++;
+      diag.changed('codexapp', 'hook error', evt.session_id || '', e.code || e.name,
+        { id: evt.session_id || '', eventType: evt.type, code: e.code || e.name });
+      return false;
+    });
+    return this.hookQueue;
+  }
+
+  metadataStatus(status, reason, database, detail = '') {
+    this.metadata = { status, reason, database: database || this.metadata.database || '',
+      detail,
+      lastSuccessAt: status === 'available' ? Date.now() : this.metadata.lastSuccessAt };
+    diag.changed('codexapp', 'metadata status', 'catalog', [status, reason, detail], this.metadata);
+  }
+
+  hookDecision(evt, outcome, reason) {
+    this.hooks[outcome]++;
+    diag.changed('codexapp', 'hook decision', evt.session_id || '', [outcome, reason],
+      { id: evt.session_id || '', outcome, reason, firstEventType: evt.type });
+  }
+
+  diagnostics() {
+    return { metadata: { ...this.metadata }, hooks: { ...this.hooks }, lastPollAt: this.lastPollAt,
+      lastPollMs: this.lastPollMs, files: { ...this.fileCounts } };
+  }
+
+  scanFiles(initial) {
     this.ensureWatcher();
     const now = Date.now();
     const seen = new Set();
-    for (const f of this.listFiles()) {
+    const listed = this.listFiles();
+    for (const f of listed) {
       if (now - f.mtime > LIVE_MS) continue;
       seen.add(f.file);
       let st = this.files.get(f.file);
-      if (!st) {
-        st = this.open(f, initial);
+      if (!st || (st.archived && !this.threads.get(st.id)?.archived)) {
+        st = this.open(f, initial || !!st?.archived);
         this.files.set(f.file, st);
+      } else if (!st.ignored && this.threads.get(st.id)?.archived) {
+        this.close(st, 'archived');
+        st.ignored = true;
+        st.archived = true;
       } else if (!st.ignored && (f.size !== st.size || f.mtime !== st.mtime)) {
         this.readNew(st, f);
       }
     }
+    const liveIds = new Set([...seen].map((file) => this.files.get(file)).filter((st) => !st.ignored).map((st) => st.id));
     for (const [file, st] of [...this.files]) {
       if (seen.has(file)) continue;
       this.files.delete(file);
-      if (!st.ignored) this.close(st, 'idle or archived');
+      if (!st.ignored && !liveIds.has(st.id)) {
+        this.close(st, listed.some((f) => f.file === file) ? 'inactive' : 'rollout_missing_or_unlisted');
+      }
     }
+    this.fileCounts = { listed: listed.length, recent: seen.size, watched: this.files.size,
+      ignored: [...this.files.values()].filter((st) => st.ignored).length };
   }
 
   // 파일 머리에서 session_meta를 읽어 데스크톱 스레드인지 판정하고 카드를 만든다.
@@ -167,11 +311,16 @@ class CodexRollouts {
   open(f, initial) {
     const meta = this.readMeta(f.file);
     if (!meta || !isDesktop(meta.originator) || !meta.cwd) {
+      if (!meta || !meta.cwd) diag.log('codexapp', 'rollout ignored',
+        { file: path.basename(f.file), reason: !meta ? 'invalid_metadata' : 'missing_directory' });
       return { ignored: true };
     }
     if (meta.subagent) {
       diag.log('codexapp', 'subagent thread ignored', { id: meta.id, parent: meta.parent, cwd: meta.cwd });
       return { ignored: true };
+    }
+    if (this.threads.get(meta.id)?.archived) {
+      return { ignored: true, archived: true, id: meta.id };
     }
     const st = {
       file: f.file,
@@ -286,6 +435,7 @@ class CodexRollouts {
           desktop: true,
           bundle_id: BUNDLE_ID,
           term_program: '',
+          event_source: 'rollout',
         },
         evt
       )
@@ -295,7 +445,7 @@ class CodexRollouts {
   close(st, why) {
     diag.log('codexapp', 'thread closed (' + why + ')', { id: st.id, cwd: st.cwd });
     const s = this.sessions.byId.get(sessionIdKey('codex', st.id));
-    if (s) this.sessions.remove(s.key);
+    if (s) this.sessions.remove(s.key, why);
   }
 }
 

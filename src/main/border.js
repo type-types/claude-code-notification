@@ -32,6 +32,7 @@ class Border {
       resizable: false,
       movable: false,
       alwaysOnTop: true,
+      hiddenInMissionControl: true,
       skipTaskbar: true,
       focusable: false,
       hasShadow: false,
@@ -70,10 +71,17 @@ class Border {
   }
 
   applyIdle() {
-    if (!this.win || this.win.isDestroyed()) return;
     if (this.pending > 0 && this.cfg.get('idleGlow')) {
-      this.win.webContents.send('idle', true);
+      const win = this.ensureWin();
+      const send = () => {
+        if (this.win === win && !win.isDestroyed() && this.pending > 0 && this.cfg.get('idleGlow')) {
+          win.webContents.send('idle', true);
+        }
+      };
+      if (win.webContents.isLoading()) win.webContents.once('did-finish-load', send);
+      else send();
     } else {
+      if (!this.win || this.win.isDestroyed()) return;
       const w = this.win;
       this.win = null;
       w.webContents.send('idle', false);

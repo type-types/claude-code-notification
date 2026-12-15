@@ -209,7 +209,10 @@ class Sessions extends EventEmitter {
       s.turnStart = 0;
     } else if (type === 'session_end') {
       const known = evt.session_id ? this.byId.get(sessionIdKey(agent, evt.session_id)) : null;
-      this.remove(known ? known.key : sessionKey(agent, cwd));
+      if (known) this.remove(known.key, 'session_end');
+      else if (!evt.session_id) this.remove(sessionKey(agent, cwd), 'session_end');
+      else diag.changed('sessions', 'event ignored', sessionIdKey(agent, evt.session_id), 'unknown_session_end',
+        { agent, id: evt.session_id, reason: 'unknown_session_end' });
     }
     const current = evt.session_id ? this.byId.get(sessionIdKey(agent, evt.session_id)) : null;
     if (evt.term_program || evt.bundle_id) {
@@ -223,6 +226,13 @@ class Sessions extends EventEmitter {
     if (evt.desktop && current && !current.desktop) {
       current.desktop = true;
       this.refresh();
+    }
+    if (current) {
+      const state = { working: !!current.turnStart && !current.alert,
+        alert: current.alert?.kind || '', stopped: !!current.stopped, desktop: !!current.desktop };
+      diag.changed('sessions', 'state', current.key, state,
+        { key: current.key, id: current.sessionId, agent, eventType: type,
+          source: evt.event_source || 'event', ...state });
     }
   }
 
@@ -298,8 +308,11 @@ class Sessions extends EventEmitter {
         sessionId: sessionId || '',
       };
       this.map.set(key, s);
+      diag.log('sessions', 'card created', { key, id: s.sessionId, agent, count: this.map.size,
+        source: sessionId ? 'session_event' : 'process_scan' });
     }
     if (sessionId) {
+      if (!s.sessionId) diag.log('sessions', 'card adopted', { key, id: sessionId, agent });
       s.sessionId = sessionId;
       this.byId.set(sessionIdKey(agent, sessionId), s);
     }
@@ -345,6 +358,8 @@ class Sessions extends EventEmitter {
       ts: Date.now(),
     };
     s.err = '';
+    diag.log('sessions', 'alert raised', { key: s.key, id: s.sessionId, kind: s.alert.kind,
+      toolName: toolName || '', pending: this.pendingCount() });
     this.refresh();
     this.emit('alert', s.alert.kind);
     this.emit('pending-changed');
@@ -365,12 +380,17 @@ class Sessions extends EventEmitter {
     }
     if (!due) return;
     due.reminds = (due.reminds || 0) + 1;
+    const owner = [...this.map.values()].find((s) => s.alert === due);
+    diag.log('sessions', 'alert reminded', { key: owner?.key, id: owner?.sessionId,
+      kind: due.kind, count: due.reminds });
     this.refresh();
     this.emit('alert', due.kind);
   }
 
-  resolveAlert(s) {
+  resolveAlert(s, reason = 'activity') {
     if (!s.alert) return;
+    diag.log('sessions', 'alert resolved', { key: s.key, id: s.sessionId, kind: s.alert.kind,
+      reason, ageMs: Date.now() - s.alert.ts });
     s.alert = null;
     s.err = '';
     this.refresh();
@@ -396,6 +416,7 @@ class Sessions extends EventEmitter {
     if (key === (this.frontKey || '')) return;
     this.frontKey = key;
     this.frontSet = new Set(keys);
+    diag.log('sessions', 'front changed', { keys });
     this.refresh();
   }
 
@@ -403,6 +424,15 @@ class Sessions extends EventEmitter {
     const s = this.map.get(key);
     if (!s || s.origin || !origin) return;
     s.origin = origin;
+    this.refresh();
+  }
+
+  setTitle(key, title) {
+    const s = this.map.get(key);
+    const value = String(title || '').replace(/\s+/g, ' ').trim();
+    if (!s || s.threadTitle === value) return;
+    s.threadTitle = value;
+    diag.log('sessions', 'title updated', { key, id: s.sessionId, hasTitle: !!value, length: value.length });
     this.refresh();
   }
 
@@ -420,6 +450,7 @@ class Sessions extends EventEmitter {
 
   setError(s, msg) {
     s.err = msg;
+    diag.log('sessions', 'card error', { key: s.key, id: s.sessionId, error: msg });
     this.refresh();
     if (s.errTimer) clearTimeout(s.errTimer);
     s.errTimer = setTimeout(() => {
@@ -428,7 +459,7 @@ class Sessions extends EventEmitter {
     }, ERR_CLEAR_MS);
   }
 
-  remove(key) {
+  remove(key, reason = 'unspecified') {
     const s = this.map.get(key);
     if (!s) return;
     if (s.errTimer) clearTimeout(s.errTimer);
@@ -436,6 +467,8 @@ class Sessions extends EventEmitter {
     for (const [id, sess] of [...this.byId]) {
       if (sess === s) this.byId.delete(id);
     }
+    diag.log('sessions', 'card removed', { key, id: s.sessionId, agent: s.agent, reason,
+      idleMin: Math.round((Date.now() - s.lastEvent) / 60000), hadAlert: !!s.alert, count: this.map.size });
     this.refresh();
     this.emit('pending-changed');
   }
@@ -512,7 +545,7 @@ class Sessions extends EventEmitter {
           idleMin: Math.round((Date.now() - s.lastEvent) / 60000),
           alert: s.alert ? s.alert.kind : '',
         });
-        this.remove(key);
+        this.remove(key, excess.has(key) ? 'excess_process_count' : 'process_gone');
       }
     }
   }
@@ -545,6 +578,7 @@ class Sessions extends EventEmitter {
       desktop: !!s.desktop,
       cwd: s.cwd,
       name: names.get(s.cwd),
+      threadTitle: s.threadTitle || '',
       origin: this.originLabel(s),
       alert: !!s.alert,
       working: !s.alert && !!s.turnStart,
