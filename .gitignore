@@ -1,5 +1,6 @@
 node_modules/
 dist/
+build/glass.node
 *.log
 .DS_Store
 

@@ -50,6 +50,71 @@ async function snapshot(win) {
   `);
 }
 
+async function checkFoldedTabs(win) {
+  const pair = [
+    { ...card('tab-left', 235), placement: { side: 'left' } },
+    { ...card('codex:tab-right', 370), placement: { side: 'right' } },
+  ];
+  async function render(items) {
+    win.webContents.send('state', state(items));
+    await wait(400);
+    return win.webContents.executeJavaScript(`
+      [...document.querySelectorAll('.card')].map(el => {
+        const tab = el.querySelector('.tab-mark');
+        const r = tab.getBoundingClientRect();
+        const paint = getComputedStyle(tab, '::before');
+        const mark = el.querySelector('.status-mark');
+        return {
+          side: el.dataset.side,
+          open: el.classList.contains('out'),
+          visible: r.left >= -1 && r.right <= innerWidth + 1 && Number(getComputedStyle(tab).opacity) > 0,
+          full: paint.content !== 'none' && paint.backgroundImage !== 'none' &&
+            parseFloat(paint.width) >= r.width - 1 && parseFloat(paint.height) >= r.height - 1,
+          surface: getComputedStyle(el).backgroundColor,
+          overlay: paint.backgroundImage,
+          animations: el.getAnimations({ subtree: true }).map(a => a.animationName).filter(Boolean),
+          shadow: getComputedStyle(el).boxShadow,
+          status: mark.offsetHeight ? getComputedStyle(mark, '::before').content : null,
+          markBackground: getComputedStyle(mark).backgroundColor,
+          markShadow: getComputedStyle(mark).boxShadow,
+          markColor: getComputedStyle(mark, '::before').color,
+          summaryColor: getComputedStyle(el.querySelector('.msg'), '::before').color,
+        };
+      })
+    `);
+  }
+
+  const working = await render(pair);
+  const completed = pair.map(item => ({
+    ...item, working: false, alert: true, kind: 'done', message: '작업 완료', bump: 'done:0', alertTs: Date.now(),
+  }));
+  const preview = await render(completed);
+  const done = await render(completed.map(item => ({ ...item, alertTs: Date.now() - 3100 })));
+  const idle = await render(pair.map(item => ({ ...item, working: false })));
+  for (const tabs of [working, done]) {
+    assert.deepEqual(tabs.map(t => t.side), ['left', 'right']);
+    for (const t of tabs) assert.ok(!t.open && t.visible, 'visible folded tab: ' + JSON.stringify(t));
+  }
+  for (const i of [0, 1]) {
+    assert.ok(working[i].full, 'paint covers the working tab');
+    assert.equal(working[i].status, null, 'the full working tab replaces the small indicator');
+    assert.ok(preview[i].open, 'a new completion slides out');
+    assert.deepEqual(preview[i].animations, [], 'the completion preview does not bounce');
+    assert.deepEqual(done[i].animations, [], 'the folded completion stays still');
+    assert.equal(done[i].overlay, 'none', 'the folded completion has no paint overlay');
+    assert.equal(done[i].surface, preview[i].surface, 'the same completion tint remains after folding');
+    assert.notEqual(done[i].surface, idle[i].surface, 'the completion tint clears on acknowledgment');
+    assert.match(done[i].status, /✓/, 'unread completion keeps its check after three seconds');
+    assert.equal(done[i].markBackground, 'rgba(0, 0, 0, 0)', 'only the check is visible below the logo');
+    assert.equal(done[i].markShadow, 'none', 'the check has no separate shadow');
+    assert.equal(done[i].markColor, preview[i].summaryColor, 'the folded check matches the open completion');
+    assert.notEqual(done[i].shadow, idle[i].shadow, 'unread completion glows until acknowledged');
+    assert.ok(!idle[i].full && !idle[i].status, 'acknowledgment clears both the paint and the check');
+  }
+  const [permission] = await render([card('tab-left', 235, true, '승인 요청')]);
+  assert.ok(permission.open && !permission.full, 'permission requests keep their expanded presentation');
+}
+
 app.whenReady().then(async () => {
   diag.init();
   fs.writeFileSync(diag.path(), 'x'.repeat(512 * 1024));
@@ -66,11 +131,12 @@ app.whenReady().then(async () => {
   });
   win.webContents.on('console-message', (_event, _level, message) => errors.push(message));
   await win.loadFile(path.join(__dirname, '..', 'src', 'renderer', 'dock', 'dock.html'));
+  await checkFoldedTabs(win);
 
   const named = [
-    { ...card('codex:conversation-one', 100, true, '작업 완료'), name: 'DEMO',
+    { ...card('codex:conversation-one', 100, true, '작업 완료'), name: 'Store',
       threadTitle: '카드 중복 생성 오류 수정', kind: 'done' },
-    { ...card('codex:conversation-two', 150), name: 'DEMO',
+    { ...card('codex:conversation-two', 150), name: 'Store',
       threadTitle: '설정 화면과 사용량 표시 개선 작업의 긴 대화 제목 확인' },
   ];
   win.webContents.send('state', state(named));
@@ -80,18 +146,18 @@ app.whenReady().then(async () => {
     [...document.querySelectorAll('.card')].map((el) => {
       const name = el.querySelector('.name');
       const title = el.querySelector('.thread-title');
-      return { name: name.textContent, title: title.textContent, tooltip: title.title,
-        titleTop: title.getBoundingClientRect().top, nameBottom: name.getBoundingClientRect().bottom,
-        titleHeight: title.offsetHeight, titleLineHeight: parseFloat(getComputedStyle(title).lineHeight),
+      return { name: name.textContent, folder: title.textContent, tooltip: name.title,
+        nameSize: parseFloat(getComputedStyle(name).fontSize), folderSize: parseFloat(getComputedStyle(title).fontSize),
+        titleHeight: name.offsetHeight, titleLineHeight: parseFloat(getComputedStyle(name).lineHeight),
         width: el.offsetWidth, height: el.offsetHeight, top: el.offsetTop,
         scrollWidth: el.scrollWidth, clientWidth: el.clientWidth };
     })
   `);
-  assert.deepEqual(titleInfo.map((c) => c.name), ['DEMO', 'DEMO'], 'directory remains the primary card name');
-  assert.deepEqual(titleInfo.map((c) => c.title), named.map((c) => c.threadTitle));
+  assert.deepEqual(titleInfo.map((c) => c.name), named.map((c) => c.threadTitle), 'a named conversation is the primary title');
+  assert.deepEqual(titleInfo.map((c) => c.folder), named.map((c) => c.name));
   for (const c of titleInfo) {
-    assert.equal(c.tooltip, c.title, 'full conversation title is available on hover');
-    assert.ok(c.titleTop >= c.nameBottom, 'conversation title appears below the directory');
+    assert.ok(c.tooltip.includes(c.name), 'full conversation title is available on hover');
+    assert.ok(c.nameSize > c.folderSize, 'conversation title is more prominent than the directory');
     assert.ok(c.titleHeight <= c.titleLineHeight * 2 + 1, 'long title uses at most two lines');
     assert.ok(c.width <= 248 && c.scrollWidth <= c.clientWidth, 'title stays within the card');
   }
@@ -103,7 +169,7 @@ app.whenReady().then(async () => {
   const onFocus = (_event, key) => focused.push(key);
   ipcMain.on('focus', onFocus);
   const clickPoint = await win.webContents.executeJavaScript(`(() => {
-    const r = document.querySelector('.thread-title').getBoundingClientRect();
+    const r = document.querySelector('.name').getBoundingClientRect();
     return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
   })()`);
   win.webContents.sendInputEvent({ type: 'mouseDown', ...clickPoint, button: 'left', clickCount: 1 });
@@ -114,7 +180,7 @@ app.whenReady().then(async () => {
   win.webContents.send('state', state([{ ...named[0], threadTitle: '카드 중복 수정 완료' }, named[1]]));
   await wait(80);
   const renamed = await win.webContents.executeJavaScript(`
-    [...document.querySelectorAll('.thread-title')].map((el) => el.textContent)
+    [...document.querySelectorAll('.card .name')].map((el) => el.textContent)
   `);
   assert.deepEqual(renamed, ['카드 중복 수정 완료', named[1].threadTitle], 'title update preserves two independent cards');
   await win.webContents.executeJavaScript(`document.getElementById('toggle').click()`);
@@ -254,7 +320,7 @@ app.whenReady().then(async () => {
   let cr = await ctrlRect();
   assert.equal(cr.top, 14, 'panel starts at the saved top: ' + JSON.stringify(cr));
   const wasOut = cr.out;
-  // 접힌 토글 띠 안(오른쪽 가장자리 26px)을 잡고 200px 아래로 끈다
+  // 접힌 토글 띠 안을 잡고 200px 아래로 끈다
   const gripX = 272 - 20;
   const gripY = cr.top + 8;
   await dragFromTo(gripX, gripY, gripY + 200);
@@ -263,6 +329,11 @@ app.whenReady().then(async () => {
   assert.equal(cr.dragging, false, 'dragging class is cleared on drop');
   assert.equal(cr.out, wasOut, 'a drag does not toggle the panel (click suppressed)');
   assert.deepEqual(savedCtrlY, [214], 'dropped panel position is sent to main once');
+  // 밀려난 카드의 위치 전환이 끝난 뒤 실제 간격을 측정한다.
+  await win.webContents.executeJavaScript(`
+    Promise.allSettled(document.getAnimations().filter(a => a.transitionProperty === 'top')
+      .map(a => a.finished)).then(() => true)
+  `);
 
   // 패널과 카드는 같은 배치 항목이라 서로 겹치지 않고, 밀린 카드는 저장된다
   // (alpha 100과 beta 140은 처음부터 겹쳐 있어 beta가 149로 밀려 저장된다)
@@ -379,8 +450,7 @@ app.whenReady().then(async () => {
     assert.ok(!overlap, 'layout keeps cards clear of the panel: ' + JSON.stringify({ c, cr }));
   }
 
-  // 접힌 띠에 세션(5h), Fable 주간(F), Codex 주간(C)의 사용률과
-  // 남은 시간 두 줄로 쌓이고, 띠 폭(26px)은 넓어지지 않는다
+  // 접힌 띠는 브랜드 아이콘, 한도 종류, 사용률과 남은 시간을 함께 보여준다.
   const day = 86400e3;
   const usage3 = [
     { key: 'session', label: '세션', percent: 40, resetsAt: new Date(Date.now() + 3600e3).toISOString(), asOf: Date.now() },
@@ -394,15 +464,19 @@ app.whenReady().then(async () => {
     (() => {
       const t = document.getElementById('tPct');
       return { rows: [...t.children].map((e) => [...e.children].map((r) => r.textContent)),
+               identities: [...t.querySelectorAll('.brand-symbol')].map(e => e.dataset.brand),
+               headerBrands: [...document.querySelectorAll('#ctrlBody .uBrand .brand-symbol')].map(e => e.dataset.brand),
+               panelWidth: document.getElementById('ctrl').offsetWidth,
                width: t.scrollWidth, toggle: document.getElementById('toggle').offsetWidth };
     })()
   `);
-  assert.deepEqual(stripInfo.rows.map((r) => r[0]), ['5h40%', 'F12%', 'C55%'], 'strip stacks session, Fable, Codex: ' + JSON.stringify(stripInfo));
+  assert.deepEqual(stripInfo.rows.map((r) => r[0]), ['5h40%', 'Fable12%', '7d55%']);
+  assert.deepEqual(stripInfo.identities, ['claude', 'claude', 'codex']);
+  assert.deepEqual(stripInfo.headerBrands, ['claude', 'codex', 'gemini']);
   assert.ok(/^\d+m$|^\d+h\d+m$/.test(stripInfo.rows[0][1]), 'session shows time left: ' + stripInfo.rows[0][1]);
   assert.equal(stripInfo.rows[1][1], '2d5h', 'Fable shows days and hours left');
   assert.equal(stripInfo.rows[2][1], '3d2h', 'Codex weekly shows days and hours left');
-  // toggle의 offsetWidth는 26px 폭 + 오른쪽 테두리 1px
-  assert.ok(stripInfo.toggle === 27 && stripInfo.width <= 26, 'strip does not widen: ' + JSON.stringify(stripInfo));
+  assert.ok(stripInfo.panelWidth <= 272 && stripInfo.toggle === 36 && stripInfo.width <= 34, 'strip stays inside the handle: ' + JSON.stringify(stripInfo));
   // 주간 전체 항목만 있고 모델과 Codex가 없으면 세션만 남는다
   win.webContents.send('state', { cards: [card('codex:alpha', 100), second], ctrlY: 300, opacity: 1, usage: usage3.slice(0, 2), usagePulse: 2 });
   await wait(80);

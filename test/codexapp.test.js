@@ -4,6 +4,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { execFileSync } = require('child_process');
+const { createHash } = require('crypto');
 
 const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-notify-codexapp-'));
 process.env.CODEX_HOME = tempHome;
@@ -91,6 +92,65 @@ test('desktop threads become cards from the rollout file, CLI threads are ignore
   fs.rmSync(desktop);
   await watcher.poll(false);
   assert.equal(sessions.map.size, 0);
+});
+
+test('upgrade restores only the exact unread completion, without replaying alerts', async (t) => {
+  const sessions = new Sessions(new Config(), { send() {} });
+  const alerts = [];
+  sessions.on('alert', (kind) => alerts.push(kind));
+  const watcher = new CodexRollouts(sessions);
+  t.after(() => {
+    clearInterval(sessions.staleTimer);
+    watcher.stop();
+  });
+  const hashes = [];
+  for (const id of ['done', 'busy', 'aborted', 'changed', 'read']) {
+    const file = rollout(id, 'Codex Desktop', '/work/same', id);
+    append(file, { type: 'task_complete', turn_id: 'first', duration_ms: 42000 });
+    if (id !== 'read') hashes.push(createHash('sha256').update(id + ':first').digest('hex'));
+    if (id === 'busy') append(file, { type: 'task_started', turn_id: 'second' });
+    if (id === 'aborted') append(file, { type: 'turn_aborted', turn_id: 'second' });
+    if (id === 'changed') append(file, { type: 'task_complete', turn_id: 'second' });
+  }
+  await watcher.start(hashes.join(','));
+  assert.equal(sessions.pendingCount(), 1);
+  const done = sessions.byId.get('codex:done');
+  assert.equal(done.alert.kind, 'done');
+  assert.equal(done.alert.desc, '소요 42초');
+  assert.ok(sessions.byId.get('codex:busy').turnStart);
+  done.alert.ts -= 60000;
+  sessions.remind();
+  assert.deepEqual(alerts, []);
+  sessions.resolveAlert(done);
+  await watcher.poll(false);
+  assert.equal(sessions.pendingCount(), 0);
+});
+
+test('long output preserves the active tab and hidden turns stay hidden until the next prompt', async (t) => {
+  const sessions = new Sessions(new Config(), { send() {} });
+  const watcher = new CodexRollouts(sessions);
+  t.after(() => {
+    clearInterval(sessions.staleTimer);
+    watcher.stop();
+  });
+  const hidden = rollout('hidden', 'Codex Desktop', '/work/same', 'hidden');
+  append(hidden, { type: 'task_complete', turn_id: 'first' });
+  const active = rollout('active', 'Codex Desktop', '/work/same', 'active');
+  append(active, { type: 'task_complete', turn_id: 'first' });
+  append(active, { type: 'task_started', turn_id: 'second' });
+  append(active, { type: 'tool_result', text: 'x'.repeat(620000) });
+  const ids = ['hidden','active'].map(id => createHash('sha256').update(id + ':first').digest('hex'));
+  await watcher.start('', ids.join(','));
+  const current = sessions.byId.get('codex:active');
+  const old = sessions.byId.get('codex:hidden');
+  assert.ok(current.turnStart && !current.hiddenAt);
+  assert.ok(old.hiddenAt && !old.alert);
+  append(hidden, { type: 'task_started', turn_id: 'next' });
+  await watcher.poll(false);
+  assert.ok(!old.hiddenAt && old.turnStart);
+  append(active, { type: 'task_complete', turn_id: 'second' });
+  await watcher.poll(false);
+  assert.equal(current.alert.kind, 'done');
 });
 
 test('an incomplete or long header can finish after discovery without replaying past events', async (t) => {
@@ -285,6 +345,16 @@ test('only stored user conversations accept hooks and each card carries its curr
   assert.equal(sessions.byId.get('codex:two').alert, null, 'restored history remains acknowledged');
   await watcher.handleHook({ agent: 'codex', type: 'session_start', cwd: '/work/cli', session_id: 'cli' });
   assert.equal(sessions.byId.get('codex:cli').desktop, undefined, 'stored CLI conversations still accept hooks');
+  const cliKey = sessions.byId.get('codex:cli').key;
+  const cliCard = () => sent.at(-1).cards.find((card) => card.key === cliKey);
+  assert.equal(cliCard().threadTitle, 'CLI 작업');
+  sql("UPDATE threads SET name='이름 변경' WHERE id='cli';");
+  await watcher.poll(false);
+  assert.equal(cliCard().threadTitle, '이름 변경');
+  sql("UPDATE threads SET name=NULL WHERE id='cli';");
+  await watcher.poll(false);
+  assert.equal(cliCard().threadTitle, '');
+  assert.equal(cliCard().name, 'cli');
 
   const oldDir = path.join(tempHome, 'sessions', '2026', '01', '01');
   fs.mkdirSync(oldDir, { recursive: true });

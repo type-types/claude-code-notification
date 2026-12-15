@@ -66,9 +66,9 @@ function computeDisplayNames(cwds) {
 }
 
 // 턴 소요 시간을 완료 알림의 부가 정보로 요약한다.
-function elapsedLabel(startTs) {
+function elapsedLabel(startTs, endTs = Date.now()) {
   if (!startTs) return '';
-  const sec = Math.round((Date.now() - startTs) / 1000);
+  const sec = Math.round((endTs - startTs) / 1000);
   if (sec < 1) return '';
   const h = Math.floor(sec / 3600);
   const m = Math.floor((sec % 3600) / 60);
@@ -115,6 +115,7 @@ class Sessions extends EventEmitter {
     this.dock = dock;
     this.map = new Map();
     this.byId = new Map();
+    this.pendingClaudeTitles = new Map();
     this.usage = null;
     this.staleTimer = setInterval(() => {
       this.refresh();
@@ -127,6 +128,9 @@ class Sessions extends EventEmitter {
     if (!type || !evt.cwd) return;
     const agent = normAgent(evt.agent);
     evt.cwd = normCwd(evt.cwd);
+    if (agent === 'claude' && (type === 'session_start' || type === 'user_prompt_submit')) {
+      this.updateClaudeTitle(evt);
+    }
     const cwd = this.homeCwd(agent, evt.cwd, evt.session_id, type === 'session_start');
     console.log(
       '[event] ' + agent + ' ' + type + ' ' + evt.cwd + (cwd !== evt.cwd ? ' => ' + cwd : '')
@@ -151,11 +155,14 @@ class Sessions extends EventEmitter {
         name = d.name;
       }
       const who = agent === 'codex' ? 'Codex' : 'Claude';
-      this.setAlert(s, d.text || who + '가 허용을 기다리는 중', d.desc, 'permission', name);
+      this.setAlert(s, d.text || who + '가 허용을 기다리는 중', d.desc, 'permission', name, evt.tool_use_id);
     } else if (type === 'pre_tool_use') {
       const s = this.ensure(agent, cwd, evt.session_id);
       s.stopped = false;
-      if (!s.turnStart) s.turnStart = Date.now();
+      if (!s.turnStart) {
+        s.turnStart = Date.now();
+        if (!s.alert && !s.hiddenAt) this.refresh();
+      }
       this.resolveIfMatches(s, evt.tool_name || '');
       s.lastTool = { name: evt.tool_name || '', input: evt.tool_input || {}, ts: Date.now() };
     } else if (type === 'post_tool_use') {
@@ -165,15 +172,24 @@ class Sessions extends EventEmitter {
       // 사용자가 직접 입력을 보냈으면 어떤 알림이든 응답된 것이다.
       // Codex 앱 세션 기록에서 온 이벤트는 실제 턴 시작 시각을 실어 온다
       const s = this.ensure(agent, cwd, evt.session_id);
+      const started = Number(evt.turn_started_at);
+      // Codex 훅 뒤에 같은 턴의 초 단위 시작 기록이 늦게 도착할 수 있다.
+      if (s.hiddenAt && started && evt.event_source === 'rollout' &&
+          (started < Math.floor(s.hiddenAt / 1000) * 1000 ||
+           (!s.stopped && (started === s.turnStart || started === Math.floor(s.turnStart / 1000) * 1000)))) return;
+      s.hiddenAt = 0;
+      s.hiddenAlert = null;
       s.stopped = false;
-      s.turnStart = Number(evt.turn_started_at) || Date.now();
-      this.resolveAlert(s);
+      s.turnStart = started || Date.now();
+      if (s.alert) this.resolveAlert(s);
+      else this.refresh();
     } else if (type === 'turn_aborted') {
       // 사용자가 턴을 중단함 (Codex 앱 세션 기록). 요청받은 것이 없는 상태로 돌아간다
       const s = this.ensure(agent, cwd, evt.session_id);
       s.stopped = true;
       s.turnStart = 0;
-      this.resolveAlert(s);
+      if (s.alert) this.resolveAlert(s);
+      else this.refresh();
     } else if (type === 'notification') {
       // Claude Code 전용 이벤트 (Codex에는 없다). 페이로드의 notification_type
       // (permission_prompt, idle_prompt, elicitation_dialog, agent_needs_input,
@@ -188,15 +204,22 @@ class Sessions extends EventEmitter {
       if (idle || question) {
         // 유휴 알림: 턴이 끝난 뒤(요청받은 것이 없는 상태)면 무시하고,
         // 진행 중 입력 대기(질문 등)일 때만 허용 버튼 없는 알림으로 표시한다
-        if (!s.stopped && !s.alert) {
-          this.setAlert(s, question ? '질문에 답 대기 중' : '입력 대기 중', '', 'input', '');
+        const requestId = evt.elicitation_id || evt.request_id || msg;
+        const nextQuestion = question && s.alert?.kind === 'input' && requestId && requestId !== s.alert.requestId;
+        if (!s.stopped && (!s.alert || nextQuestion) && (!s.hiddenAt || question)) {
+          this.setAlert(s, question ? '질문에 답 대기 중' : '입력 대기 중', '', 'input', '',
+            requestId);
         }
-      } else if (permission && !s.stopped && !(s.alert && s.alert.kind === 'permission')) {
+      } else if (permission && (!s.hiddenAt || nt === 'permission_prompt') &&
+                 !s.stopped && !(s.alert && s.alert.kind === 'permission')) {
         // permission_request가 이미 알림을 띄웠으면 중복 발화하지 않는다 (fallback 경로).
         // 턴 종료 후 뒤늦게 도착한 이벤트가 완료 알림을 낡은 permission 알림으로
         // 덮지 않도록 stop 이후에는 무시한다
         const d = this.toolDetail(s);
-        this.setAlert(s, d.text || msg, d.desc, 'permission', d.name);
+        // 도구 정보가 없는 후속 알림은 방금 숨긴 권한 요청을 반복할 수 있다.
+        if (!(s.hiddenAlert?.kind === 'permission' && s.hiddenAlert.toolName && !d.name)) {
+          this.setAlert(s, d.text || msg, d.desc, 'permission', d.name, evt.tool_use_id);
+        }
       }
       // 그 외(auth_success, agent_completed, quota_auto_resume_* 등)는 판단이
       // 필요한 일이 아니므로 알림을 띄우지 않는다
@@ -208,6 +231,7 @@ class Sessions extends EventEmitter {
       this.setAlert(s, '작업 완료', elapsedLabel(s.turnStart), 'done', '');
       s.turnStart = 0;
     } else if (type === 'session_end') {
+      if (agent === 'claude') this.pendingClaudeTitles.delete(evt.session_id);
       const known = evt.session_id ? this.byId.get(sessionIdKey(agent, evt.session_id)) : null;
       if (known) this.remove(known.key, 'session_end');
       else if (!evt.session_id) this.remove(sessionKey(agent, cwd), 'session_end');
@@ -240,6 +264,7 @@ class Sessions extends EventEmitter {
   // 실제로 실행됐을 때만 지워서, 병렬 도구나 서브에이전트의 이벤트가
   // 아직 대기 중인 권한 알림을 지워버리는 것을 막는다.
   resolveIfMatches(s, toolName) {
+    if (s.hiddenAlert && (!s.hiddenAlert.toolName || s.hiddenAlert.toolName === toolName)) s.hiddenAlert = null;
     if (!s.alert) return;
     if (s.alert.kind === 'permission' && s.alert.toolName && s.alert.toolName !== toolName) return;
     // hook POST는 순서 보장이 없어서, 턴의 마지막 도구 이벤트가 stop보다
@@ -315,6 +340,10 @@ class Sessions extends EventEmitter {
       if (!s.sessionId) diag.log('sessions', 'card adopted', { key, id: sessionId, agent });
       s.sessionId = sessionId;
       this.byId.set(sessionIdKey(agent, sessionId), s);
+      if (agent === 'claude' && this.pendingClaudeTitles.has(sessionId)) {
+        s.threadTitle = this.pendingClaudeTitles.get(sessionId);
+        this.pendingClaudeTitles.delete(sessionId);
+      }
     }
     s.lastEvent = Date.now();
     this.refresh();
@@ -330,7 +359,16 @@ class Sessions extends EventEmitter {
     return formatTool(t.name, t.input);
   }
 
-  setAlert(s, message, desc, kind, toolName) {
+  setAlert(s, message, desc, kind, toolName, requestId) {
+    if (s.hiddenAt) {
+      if (kind === 'done') return;
+      const prior = s.hiddenAlert;
+      if (prior && prior.kind === kind && (prior.requestId && requestId
+        ? prior.requestId === requestId
+        : prior.message === message && prior.desc === (desc || ''))) return;
+      s.hiddenAt = 0;
+      s.hiddenAlert = null;
+    }
     // 완료 알림이 두 경로(Codex 앱 세션 기록과 hook)로 몇 초 차이로 오면 두 번째는
     // 소리 없이 소요 시간만 갱신한다
     if (s.alert && s.alert.kind === 'done' && kind === 'done' && Date.now() - s.alert.ts < 5000) {
@@ -345,6 +383,7 @@ class Sessions extends EventEmitter {
       s.alert &&
       s.alert.kind === (kind || 'permission') &&
       s.alert.message === message &&
+      (!s.alert.requestId || !requestId || s.alert.requestId === requestId) &&
       s.alert.desc === (desc || '')
     ) {
       s.alert.ts = Date.now();
@@ -355,6 +394,7 @@ class Sessions extends EventEmitter {
       desc: desc || '',
       kind: kind || 'permission',
       toolName: toolName || '',
+      requestId,
       ts: Date.now(),
     };
     s.err = '';
@@ -387,6 +427,16 @@ class Sessions extends EventEmitter {
     this.emit('alert', due.kind);
   }
 
+  restoreDone(id, ts, duration) {
+    const s = this.byId.get(sessionIdKey('codex', id));
+    if (!s?.desktop || s.hiddenAt || s.alert || s.turnStart || !Number.isFinite(ts) || ts <= 0 || ts > Date.now()) return;
+    const desc = Number.isFinite(duration) && duration > 0 ? elapsedLabel(ts - duration, ts) : '';
+    s.stopped = true;
+    s.alert = { kind: 'done', message: '작업 완료', desc, ts, reminds: REMIND_MAX };
+    this.refresh();
+    this.emit('pending-changed');
+  }
+
   resolveAlert(s, reason = 'activity') {
     if (!s.alert) return;
     diag.log('sessions', 'alert resolved', { key: s.key, id: s.sessionId, kind: s.alert.kind,
@@ -395,6 +445,15 @@ class Sessions extends EventEmitter {
     s.err = '';
     this.refresh();
     this.emit('pending-changed');
+  }
+
+  hideCard(s) {
+    if (!s || this.map.get(s.key) !== s || s.hiddenAt) return;
+    s.hiddenAt = Date.now();
+    s.hiddenAlert = s.alert && s.alert.kind !== 'done' ? s.alert : null;
+    diag.log('sessions', 'card hidden', { key: s.key, id: s.sessionId, alert: s.alert?.kind || '' });
+    if (s.alert) this.resolveAlert(s, 'card_hidden');
+    else this.refresh();
   }
 
   setUsage(limits, error = '') {
@@ -434,6 +493,23 @@ class Sessions extends EventEmitter {
     s.threadTitle = value;
     diag.log('sessions', 'title updated', { key, id: s.sessionId, hasTitle: !!value, length: value.length });
     this.refresh();
+  }
+
+  updateClaudeTitle(evt) {
+    const id = evt.session_id;
+    if ((evt.agent && evt.agent !== 'claude') || typeof id !== 'string' || !id || id.length > 256) return;
+    const raw = evt.type === 'statusline' ? evt.session_name : evt.session_title;
+    if (typeof raw !== 'string') return;
+    const title = raw.replace(/\s+/g, ' ').trim().slice(0, 512);
+    if (!title) return;
+    const s = this.byId.get(sessionIdKey('claude', id));
+    if (s) return this.setTitle(s.key, title);
+
+    // 상태 표시줄이 첫 훅보다 먼저 올 수 있다. 제목만으로 카드를 만들지 않는다.
+    const pending = this.pendingClaudeTitles;
+    pending.delete(id);
+    pending.set(id, title);
+    if (pending.size > 64) pending.delete(pending.keys().next().value);
   }
 
   // 카드 툴팁에 표시할 세션 출처 이름
@@ -577,12 +653,13 @@ class Sessions extends EventEmitter {
   // 도크로 보낼 전체 카드 목록. 저장된 세로 위치(y), 패널 위치, 투명도를 함께 싣는다.
   // 위치가 없는 새 카드는 y: null로 보내고 renderer가 빈자리에 배치한다.
   refresh() {
-    const names = computeDisplayNames([...new Set([...this.map.values()].map((s) => s.cwd))]);
+    const visible = [...this.map.values()].filter((s) => !s.hiddenAt);
+    const names = computeDisplayNames([...new Set(visible.map((s) => s.cwd))]);
     const ys = this.cfg.get('cardY') || {};
     const placements = this.cfg.get('placements') || {};
     const now = Date.now();
     const target = this.alertTarget();
-    const cards = [...this.map.values()].map((s) => ({
+    const cards = visible.map((s) => ({
       target: s === target,
       alertTs: s.alert ? s.alert.ts : 0,
       key: s.key,

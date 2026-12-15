@@ -3,6 +3,7 @@ const os = require('os');
 const path = require('path');
 const { execFile } = require('child_process');
 const { promisify } = require('util');
+const { createHash } = require('crypto');
 const diag = require('./diag');
 const { sessionIdKey } = require('./sessions');
 
@@ -39,6 +40,7 @@ const LIVE_MS = 3 * 60 * 60 * 1000;
 const HEADER_CHUNK_BYTES = 64 * 1024;
 const MAX_HEADER_BYTES = 4 * 1024 * 1024;
 const TAIL_BYTES = 512 * 1024;
+const MAX_TAIL_BYTES = 8 * 1024 * 1024;
 const BUNDLE_ID = 'com.openai.codex';
 
 function isDesktop(originator) {
@@ -72,8 +74,14 @@ class CodexRollouts {
     this.lastSummary = '';
   }
 
-  start() {
-    const ready = this.poll(true);
+  start(unreadTurns = '', hiddenTurns = '') {
+    const hashes = (text) => new Set(text.split(',').filter((id) => /^[a-f0-9]{64}$/.test(id)));
+    this.unreadTurns = hashes(unreadTurns);
+    this.hiddenTurns = hashes(hiddenTurns);
+    const ready = this.poll(true).finally(() => {
+      this.unreadTurns.clear();
+      this.hiddenTurns.clear();
+    });
     this.timer = setInterval(() => this.poll(false), POLL_MS);
     return ready;
   }
@@ -343,12 +351,16 @@ class CodexRollouts {
     this.emit(st, { type: 'session_start' });
     if (initial) {
       // 꼬리에서 마지막 턴 상태만 복원한다 (지난 완료 알림을 다시 울리지 않는다)
-      const start = Math.max(meta.headerEnd, f.size - TAIL_BYTES);
-      const text = this.readRange(f.file, start, f.size);
-      const lines = text.split('\n');
-      st.partial = lines.pop() || '';
-      for (const line of lines) this.handle(st, line, false);
+      this.readLastTurn(st);
       if (st.working) this.emit(st, { type: 'user_prompt_submit', turn_started_at: st.turnStartedAt });
+      if (st.hidden) {
+        const session = this.sessions.byId.get(sessionIdKey('codex', st.id));
+        if (session && !session.alert) this.sessions.hideCard(session);
+        delete st.hidden;
+      } else if (st.unread) {
+        this.sessions.restoreDone(st.id, st.unread.ts, st.unread.duration);
+        delete st.unread;
+      }
       st.offset = f.size;
     } else {
       this.readNew(st, f);
@@ -406,6 +418,25 @@ class CodexRollouts {
     }
   }
 
+  // 도구 출력이 길어도 마지막 작업의 시작 또는 종료를 찾을 때까지만 거슬러 올라간다.
+  readLastTurn(st) {
+    const limit = Math.max(st.offset, st.size - MAX_TAIL_BYTES);
+    let end = st.size;
+    let carry = '';
+    while (end > limit) {
+      const start = Math.max(limit, end - TAIL_BYTES);
+      const chunk = this.readRange(st.file, start, end);
+      if (!chunk) break;
+      const lines = (chunk + carry).split('\n');
+      if (end === st.size) st.partial = lines.pop() || '';
+      carry = start > st.offset ? lines.shift() || '' : '';
+      for (let i = lines.length - 1; i >= 0; i--) {
+        if (this.handle(st, lines[i], false)) return;
+      }
+      end = start;
+    }
+  }
+
   // 지난 읽기 위치 이후에 추가된 줄만 읽어 이벤트로 처리한다
   readNew(st, f) {
     if (f.size < st.offset) {
@@ -431,6 +462,14 @@ class CodexRollouts {
     }
     if (obj.type !== 'event_msg' || !obj.payload) return;
     const p = obj.payload;
+    if (!['task_started', 'task_complete', 'turn_aborted'].includes(p.type)) return false;
+    if (!live && p.turn_id && (this.unreadTurns?.size || this.hiddenTurns?.size)) {
+      const hash = createHash('sha256').update(st.id + ':' + p.turn_id).digest('hex');
+      if (this.hiddenTurns?.has(hash)) st.hidden = true;
+      else if (p.type === 'task_complete' && this.unreadTurns?.has(hash)) {
+        st.unread = { ts: Date.parse(obj.timestamp), duration: p.duration_ms };
+      }
+    }
     if (p.type === 'task_started') {
       st.working = true;
       st.turnStartedAt = p.started_at ? Number(p.started_at) * 1000 : Date.parse(obj.timestamp) || Date.now();
@@ -442,6 +481,7 @@ class CodexRollouts {
       st.working = false;
       if (live) this.emit(st, { type: 'turn_aborted' });
     }
+    return true;
   }
 
   emit(st, evt) {

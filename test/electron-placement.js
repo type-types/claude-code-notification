@@ -6,6 +6,7 @@ const { app, BrowserWindow, ipcMain } = require('electron');
 
 const width = 980;
 const height = 780;
+const rendererRoot = process.env.CC_NOTIFY_RENDERER_ROOT || path.join(__dirname, '../src');
 const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-placement-'));
 app.setPath('userData', profile);
 app.on('quit', () => fs.rmSync(profile, { recursive: true, force: true }));
@@ -44,31 +45,36 @@ async function run() {
 
   const win = new BrowserWindow({
     show: false, frame: false, width, height, useContentSize: true, focusable: false,
-    webPreferences: { backgroundThrottling: false, preload: path.join(__dirname, '../src/preload/dock.js') },
+    webPreferences: { backgroundThrottling: false, preload: path.join(rendererRoot, 'preload/dock.js') },
   });
   const web = win.webContents;
   const errors = [];
   web.on('console-message', (_event, level, message) => {
     if (level >= 3) errors.push(message);
   });
-  await win.loadFile(path.join(__dirname, '../src/renderer/dock/dock.html'));
+  await win.loadFile(path.join(rendererRoot, 'renderer/dock/dock.html'));
   const send = (cards, extra = {}) => web.send('state', { cards, ctrlY: 14, opacity: 1, usage: null, usagePulse: 0, ...extra });
-  const evaluate = (script) => web.executeJavaScript(script);
+  const evaluate = (script) => web.executeJavaScript(script).catch(error => {
+    throw new Error('Renderer assertion failed: ' + script, { cause:error });
+  });
   const matches = (selector) => evaluate('Boolean(document.querySelector(' + JSON.stringify(selector) + '))');
   const rect = (selector) => evaluate('document.querySelector(' + JSON.stringify(selector) + ').getBoundingClientRect().toJSON()');
   const card = (key) => '.card[data-key="' + key + '"]';
+  let held = false;
   const mouse = (type, x, y) => {
     const event = { type, x: Math.round(x), y: Math.round(y) };
+    if (type === 'mouseMove' && held) event.modifiers = ['leftButtonDown'];
     if (type !== 'mouseMove') Object.assign(event, { button: 'left', clickCount: 1 });
     web.sendInputEvent(event);
+    if (type !== 'mouseMove') held = type === 'mouseDown';
   };
-  async function hit(selector) {
+  async function hit(selector, offsetY) {
     const r = await rect(selector);
     const left = Math.max(0, r.left), right = Math.min(width, r.right);
     assert.ok(right - left >= 2, selector + ' must have a visible hit area');
-    return { x: (left + right) / 2, y: r.top + Math.min(r.height / 2, 16) };
+    return { x: (left + right) / 2, y: r.top + (offsetY ?? r.height / 2) };
   }
-  async function drag(from, dx, dy, fast = false) {
+  async function drag(from, dx, dy, fast = false, beforeRelease) {
     mouse('mouseMove', from.x, from.y);
     await wait(20);
     mouse('mouseDown', from.x, from.y);
@@ -78,6 +84,7 @@ async function run() {
       mouse('mouseMove', from.x + dx * i / steps, from.y + dy * i / steps);
     }
     if (!fast) await wait(95);
+    if (beforeRelease) await beforeRelease();
     mouse('mouseUp', from.x + dx, from.y + dy);
     await wait(50);
     mouse('mouseMove', width / 2, height - 12);
@@ -87,6 +94,67 @@ async function run() {
     const entry = placements.filter(p => p.key === key).at(-1);
     assert.equal(entry?.side, side, 'saved side for ' + key + ', got ' + JSON.stringify(entry));
     assert.ok(Number.isFinite(entry.x) && entry.x >= 0 && entry.x <= 1, 'saved normalized horizontal position');
+    return entry;
+  }
+  function radii(selector) {
+    return evaluate(`(() => {
+      const s = getComputedStyle(document.querySelector(${JSON.stringify(selector)}));
+      return [s.borderTopLeftRadius, s.borderTopRightRadius, s.borderBottomLeftRadius, s.borderBottomRightRadius].map(parseFloat);
+    })()`);
+  }
+  async function symmetric(selector) {
+    await until(async () => {
+      const values = await radii(selector);
+      return Math.max(...values) - Math.min(...values) < 0.5 && values.every(v => v > 0);
+    }, 'all four corners become equally round on ' + selector);
+  }
+  async function edgeShape(selector, side, attribute = 'data-side') {
+    const target = selector + '[' + attribute + '="' + side + '"]';
+    await until(async () => {
+      if (!await matches(target)) return false;
+      const [tl,tr,bl,br] = await radii(target);
+      return Math.abs(tl-bl) < 0.5 && Math.abs(tr-br) < 0.5 && (side === 'left' ? tr > tl + 2 : tl > tr + 2);
+    }, 'the rounded tip faces into the screen for ' + target);
+  }
+  async function checkBrand(selector, label) {
+    const read = () => evaluate(`(() => {
+      const el = document.querySelector(${JSON.stringify(selector)});
+      const shown = node => {
+        if (!node || !node.checkVisibility({checkOpacity:true, checkVisibilityCSS:true})) return false;
+        const r = node.getBoundingClientRect();
+        return Math.min(r.right, innerWidth) - Math.max(r.left, 0) >= 3 && r.height >= 3;
+      };
+      const service = el.querySelector('.service');
+      return {logo:shown(el.querySelector('.brand-logo svg')), label:shown(service) ? service.textContent.trim() : ''};
+    })()`);
+    await until(async () => {
+      const result = await read();
+      return result.logo && result.label === label;
+    }, 'a visible logo and service name for ' + label + ' on ' + selector);
+  }
+  async function checkTitle(selector, title, folder) {
+    const text = await evaluate(`(() => {
+      const el = document.querySelector(${JSON.stringify(selector)});
+      return ['.name','.thread-title'].map(s => el.querySelector(s).textContent.trim());
+    })()`);
+    assert.deepEqual(text, [title, folder]);
+  }
+  async function checkSummary(selector, sample) {
+    const lines = await evaluate(`(() => {
+      const card = document.querySelector(${JSON.stringify(selector)});
+      const bounds = card.getBoundingClientRect();
+      return ['.msg','.desc'].map(s => {
+        const el = card.querySelector(s);
+        const r = el.getBoundingClientRect();
+        return {text:el.textContent, y:r.top, height:r.height, width:Math.min(bounds.right,r.right)-Math.max(bounds.left,r.left), line:parseFloat(getComputedStyle(el).lineHeight)};
+      });
+    })()`);
+    assert.deepEqual(lines.map(line => line.text), [sample.message, sample.desc]);
+    for (const {height, line, width} of lines) {
+      assert.ok(height > 6 && height <= line + 1, 'each summary occupies one visible line, got height ' + height + ' and line height ' + line);
+      assert.ok(width > 12, 'both the message and description remain inside the card, got widths ' + lines.map(l => l.width));
+    }
+    assert.ok(Math.abs(lines[0].y - lines[1].y) < 3, 'message and description share one row');
   }
 
   const moving = fixture('codex:placement-review', '검색 결과 정렬', 170);
@@ -96,8 +164,28 @@ async function run() {
   await until(() => matches(movingCard + '.working'), 'working session was rendered');
   assert.ok(await matches('#op'), 'opacity control is available');
   await wait(430);
-  await drag(await hit(movingCard), -380, 8);
+  await checkTitle(movingCard, moving.threadTitle, moving.name);
+  await edgeShape(movingCard, 'right');
+  const reduce = await evaluate("matchMedia('(prefers-reduced-motion: reduce)').matches");
+  await evaluate(`(() => {
+    window.placementMotion = [];
+    const el = document.querySelector(${JSON.stringify(movingCard)});
+    el.addEventListener('transitionrun', e => {
+      if (e.target === el && /radius/.test(e.propertyName)) window.placementMotion.push(e.propertyName);
+    });
+  })()`);
+  await drag(await hit(movingCard), -380, 8, false, () => symmetric(movingCard + '.free-drag'));
   saved(moving.key, 'float');
+  await symmetric(movingCard);
+  await checkBrand(movingCard, 'Codex');
+  const testClaude = async () => {
+    const folded = await hit(card(fixed.key));
+    mouse('mouseMove', folded.x, folded.y);
+    await wait(340);
+    await checkBrand(card(fixed.key), 'Claude Code');
+    mouse('mouseMove', width / 2, height - 12);
+  };
+  await testClaude();
   let r = await rect(movingCard);
   assert.ok(r.left > 0 && r.right < width, 'floating card stays entirely on screen');
   await drag(await hit('#toggle'), -335, 35);
@@ -107,10 +195,30 @@ async function run() {
 
   await drag(await hit(movingCard), -90, 3, true);
   saved(moving.key, 'left');
+  await edgeShape(movingCard, 'left');
   r = await rect(movingCard);
   assert.ok(r.left < 0 && r.right >= 12 && r.right < 64, 'left dock exposes a clickable strip');
+  // Opening the left tab must keep its upper grab point clear of the close button.
+  await drag(await hit(movingCard, 16), 310, 12, false, () => symmetric(movingCard + '.free-drag'));
+  saved(moving.key, 'float');
+  await symmetric(movingCard);
+  const free = movingCard + '.free-drag';
+  const from = await hit(movingCard);
+  await drag(from, 45, 0, false, async () => {
+    for (const [side, edge] of [['left', 26], ['right', width - 26]]) {
+      mouse('mouseMove', edge, from.y);
+      await edgeShape(free, side, 'data-near');
+      mouse('mouseMove', from.x + 45, from.y);
+      await until(() => matches(free + ':not([data-near="left"]):not([data-near="right"])'), 'leaving the edge clears its preview');
+      await symmetric(free);
+    }
+    await wait(100);
+  });
+  saved(moving.key, 'float');
   await drag(await hit(movingCard), 100, 1, true);
   saved(moving.key, 'right');
+  await edgeShape(movingCard, 'right');
+  if (!reduce) assert.ok(await evaluate('window.placementMotion.length > 0'), 'corner morphs produce a radius transition');
   r = await rect(movingCard);
   assert.ok(r.right > width && width-r.left >= 12 && width-r.left < 64, 'right dock exposes a clickable strip');
   savedY.length = 0;
@@ -118,12 +226,28 @@ async function run() {
   saved(moving.key, 'right');
   assert.ok((await rect(movingCard)).top > r.top + 50, 'a vertical edge drag still changes height');
   assert.ok(savedY.some(ys => Number.isFinite(ys[moving.key])), 'vertical position persisted');
+  for (const [origin, destination, direction] of [['right','left',-1], ['left','right',1]]) {
+    await edgeShape(movingCard, origin);
+    const tab = await hit(movingCard);
+    mouse('mouseMove', tab.x, tab.y);
+    await wait(340);
+    const expanded = await hit(movingCard);
+    assert.ok(expanded.x > 32 && expanded.x < width - 32, 'grabbing from inside an expanded dock card');
+    await drag(expanded, direction * 238, 3, true);
+    saved(moving.key, 'float');
+    await drag(await hit(movingCard), direction * 110, 2, true);
+    saved(moving.key, destination);
+  }
+  for (const [direction, destination] of [[-1,'left'], [1,'right']]) {
+    await drag(await hit(movingCard), direction * 275, 4, true);
+    saved(moving.key, destination);
+  }
   assert.deepEqual(focus, [], 'drag gestures never open a session');
   assert.deepEqual(dismissed, []);
 
   const doneItem = fixture('codex:done-preview', '검색 화면 회귀 테스트', 230, {
     alert: true, working: false, kind: 'done', bump: 'complete:0', alertTs: Date.now(), message: '작업 완료',
-    desc: '최근 수정순 정렬을 확인했습니다.', placement: {side:'right',x:1},
+    desc: '소요 42초', placement: {side:'right',x:1},
   });
   const permissionItem = fixture('claude-permission', '키보드 탐색 검증', 500, {
     alert: true, working: false, kind: 'permission', bump: 'approval:0', alertTs: Date.now(), message: '승인이 필요합니다.',
@@ -131,6 +255,9 @@ async function run() {
   const doneCard = card(doneItem.key), permissionCard = card(permissionItem.key);
   const open = doneCard + '.alert.done.out';
   const refresh = () => send([doneItem,permissionItem]);
+  send([{ ...doneItem, alertTs: Date.now() - 60000, bump: 'prior:0' }]);
+  await until(() => matches(doneCard + '.folded-done:not(.out)'), 'unread badges survive restart without replaying a preview', 800);
+  doneItem.alertTs = Date.now();
   refresh();
   await until(() => matches(open), 'new completion opens a preview');
   await wait(1050);
@@ -150,6 +277,9 @@ async function run() {
   const tab = await hit(doneCard);
   mouse('mouseMove', tab.x, tab.y);
   await until(() => matches(open), 'hover reopens the completed card');
+  await wait(350);
+  const fullDone = await rect(doneCard);
+  await checkBrand(doneCard, 'Codex');
   mouse('mouseMove', width / 2, height - 12);
   await until(() => matches(doneCard + '.alert.done:not(.out)'), 'leaving restores the tab without marking it read');
   assert.deepEqual(focus, []);
@@ -164,6 +294,42 @@ async function run() {
   assert.deepEqual(focus, [doneItem.key]);
   assert.deepEqual(dismissed, []);
 
+  mouse('mouseMove', width / 2, height - 12);
+  await wait(360);
+  const collapsed = await hit(doneCard);
+  mouse('mouseMove', collapsed.x, collapsed.y);
+  await until(() => matches(open), 'a completed tab can be pulled out from its preview');
+  await wait(300);
+  await drag(await hit(doneCard), -345, 25);
+  const donePlacement = saved(doneItem.key, 'float');
+  assert.deepEqual(focus, [doneItem.key], 'pulling out a completion has no extra focus action');
+  const original = await rect(doneCard);
+  assert.ok(original.left > 0 && original.right < width);
+  assert.ok(original.width >= fullDone.width - 4 && original.height >= fullDone.height - 4, 'pulling out the completion preserves its full size');
+  await checkSummary(doneCard, doneItem);
+  const changed = {
+    ...doneItem, y:original.top, placement:{side:'float',x:donePlacement.x},
+    threadTitle:'정렬 결과 최종 확인', bump:'next:0', alertTs:Date.now(),
+    message:'최신순과 이름순으로 정렬한 검색 결과를 모두 확인했습니다. 다음 요청을 진행하실 수 있습니다.',
+    desc:'키보드 탐색과 모바일에서 같은 순서로 표시됩니다.',
+  };
+  const claudeDone = {
+    ...fixed, working:false, alert:true, kind:'done', bump:'claude:0', alertTs:Date.now(), message:'문구 확인 완료',
+    desc:'내비게이션 메뉴를 점검했습니다.', threadTitle:'', placement:{side:'float',x:.08},
+  };
+  send([changed,claudeDone]);
+  await until(() => matches(card(fixed.key) + '.done'), 'a completed Claude Code session is shown');
+  await checkTitle(doneCard, changed.threadTitle, changed.name);
+  await checkTitle(card(fixed.key), claudeDone.name, '');
+  await checkBrand(card(fixed.key), 'Claude Code');
+  await wait(3300);
+  assert.ok(await matches(doneCard + '.out[data-side="float"]:not(:hover)'), 'an untouched floating completion stays expanded');
+  const settled = await rect(doneCard);
+  assert.ok(Math.abs(settled.left-original.left) < 3 && Math.abs(settled.top-original.top) < 3, 'changing a session title keeps its position');
+  assert.ok(settled.width >= original.width - 4 && settled.height >= original.height - 4, 'floating completion keeps its full size after the timer');
+  await checkSummary(doneCard, changed);
+  await checkBrand(doneCard, 'Codex');
+
   const weekly = { key:'codex:primary', agent:'codex', windowMinutes:10080, label:'주간',
     percent:17, asOf:Date.now(), resetsAt:new Date(Date.now() + 3600000).toISOString() };
   const stale = { key:'session', label:'세션', percent:0, asOf:Date.now(), expired:true };
@@ -172,9 +338,15 @@ async function run() {
   assert.match(await evaluate("document.querySelector('.uNotice').textContent"), /claude auth login/);
   assert.deepEqual(await evaluate("Array.from(document.querySelectorAll('.uPct'), e => e.textContent)"), ['17%']);
   assert.ok(!(await evaluate("document.querySelector('#tPct').textContent")).includes('0%'));
-  send([moving, permissionItem], { usage:[{...stale, expired:false, source:'statusline'}, weekly], usageError:'login' });
+  send([moving, permissionItem], { ctrlPlacement:{side:'float',x:.9}, usage:[{...stale, expired:false, source:'statusline'}, weekly], usageError:'login' });
   await until(() => matches('.uRow[data-brand="claude"]'), 'an actual zero is rendered');
   assert.ok(await matches('.uHead button.problem'), 'partial statusline data preserves the weekly lookup error');
+  for (const brand of ['claude', 'codex']) {
+    const logo = '#usage .uHead[data-brand="' + brand + '"] svg';
+    assert.ok(await matches(logo), 'usage shows an SVG logo for ' + brand);
+    const bounds = await rect(logo);
+    assert.ok(bounds.width >= 8 && bounds.height >= 8 && bounds.right <= width, brand + ' usage logo is visible');
+  }
   const changeOpacity = value => evaluate(`{
     const slider = document.querySelector('#op');
     slider.value = ${value};
@@ -191,9 +363,9 @@ async function run() {
 
   if (process.env.CC_NOTIFY_CARDS_SCREENSHOT) {
     const samples = [
-      fixture('codex:sample-review', '검색 결과 정렬', 225, { placement:{side:'float',x:.58} }),
-      fixture('claude-design', '메뉴 키보드 이동', 420, { placement:{side:'left',x:0}, front:true }),
-      { ...doneItem, key:'codex:sample-done', y:360, bump:'sample:0', alertTs:Date.now() },
+      fixture('claude-design', '메뉴 키보드 이동', 440, { name:'디자인 가이드', placement:{side:'left',x:0}, front:true }),
+      fixture('codex:sample-review', '주문 내역 필터 정리', 388, { name:'결제 화면', placement:{side:'right',x:1}, front:true }),
+      { ...doneItem, key:'codex:sample-done', y:265, name:'검색 화면', threadTitle:'검색 결과 정렬 검증', placement:{side:'float',x:.43}, bump:'sample:0', alertTs:Date.now() },
     ];
     const now = Date.now();
     const sampleLimit = (key, label, percent, remainingMs) => ({

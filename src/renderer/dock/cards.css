@@ -1,109 +1,186 @@
-/* 창 바깥에 숨기는 폭은 기존 11px. 왼쪽에는 오른쪽과 대칭으로 배치한다. */
-#ctrl[data-side="left"] {
-  --offset: -203px;
+/* 좌우 화면 밖 11px의 여백을 사용한다. 마우스를 따라갈 때도 모서리와 그림자는 전환한다. */
+#ctrl, .card {
+  --morph: border-radius .22s cubic-bezier(.22,.72,.22,1), box-shadow .22s ease;
+  --tip: 16px;
+  --dock: 9px;
+  border-radius: var(--tip) var(--dock) var(--dock) var(--tip);
+}
+#ctrl { transition: transform .22s ease, top .25s ease, var(--morph); overflow: hidden; }
+#ctrl[data-side="left"], .card[data-side="left"] {
   left: -11px;
   right: auto;
-  flex-direction: row-reverse;
+  border-radius: var(--dock) var(--tip) var(--tip) var(--dock);
 }
-#ctrl[data-side="left"] #ctrlBody { padding-inline: 23px 12px; }
-#ctrl[data-side="left"] #toggle { border-right: 0; border-left: 1px solid var(--line); border-radius: 0 11px 11px 0; }
+#ctrl[data-side="left"] { --offset: -203px; flex-direction: row-reverse; }
+#ctrl[data-side="left"] #ctrlBody { padding-inline: 22px 10px; }
+#ctrl[data-side="left"] #toggle { border-right: 0; border-left: 1px solid var(--line); border-radius: 0; }
 #ctrl[data-side="float"] #ctrlBody { padding-right: 12px; }
+/* 패널을 꺼낼 때 탭과 본문을 함께 전환한다. */
+#ctrl #toggle { transition: border-radius .22s ease; }
+#ctrl:is([data-side="float"],.free-drag) #toggle { border-radius: 14px 0 0 14px; }
+#ctrl[data-side="left"].free-drag #toggle { border-radius: 0 14px 14px 0; }
 #ctrl[data-side="float"], #ctrl.free-drag,
 .card[data-side="float"], .card.free-drag {
   right: auto;
   transform: translateX(0);
-  animation: none;
+  border-radius: 15px;
 }
+#ctrl.free-drag[data-near="left"], .card.free-drag[data-near="left"] {
+  border-radius: var(--dock) var(--tip) var(--tip) var(--dock);
+}
+#ctrl.free-drag[data-near="right"], .card.free-drag[data-near="right"] {
+  border-radius: var(--tip) var(--dock) var(--dock) var(--tip);
+}
+
+/* 접힌 탭 28px과 화면 밖 여백 11px을 빼고 카드 너비에 맞춰 이동한다. */
 .card {
+  --brand: var(--claude);
+  --surface: var(--paper);
+  --signal: var(--warn);
+  --tip: 17px;
+  --dock: 8px;
+  position: absolute;
+  isolation: isolate;
+  right: -11px;
+  transform: translateX(calc(100% - 39px));
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  width: max-content;
+  min-width: 174px;
+  max-width: 248px;
+  box-sizing: border-box;
+  padding: 9px 24px 9px 15px;
+  overflow: hidden;
   color: var(--ink);
-  background: var(--paper);
-  border-color: var(--line);
+  background: var(--surface);
+  border: 1px solid var(--line);
   box-shadow: var(--shadow);
   cursor: pointer;
-  min-width: 104px;
-  padding: 11px 25px 11px 27px;
-  border-radius: 11px;
+  text-align: left;
+  font-size: 12px;
+  line-height: 16px;
+  letter-spacing: -.12px;
+  transition: top .12s ease, transform .22s ease, background-color var(--fade,.24s), border-color .24s,
+    width .22s ease, padding .2s ease, var(--morph);
 }
-.card.waiting { background: var(--paper); border-color: var(--line); }
-.card .name, .card .thread-title { text-align: left; }
-.card .name { font-size: 12px; line-height: 16px; letter-spacing: -.15px; }
-.card .thread-title { color: var(--sub); font-size: 11px; line-height: 15px; }
-.card .err { color: var(--crit); }
-.card .msg { font-size: 11px; line-height: 15px; }
-.card .desc { font-size: 10px; }
-.card.alert { background: light-dark(#fff5df, #392e21); border-color: light-dark(#dfa858,#c49356); }
-.card.alert .msg, .card.alert .desc { color: var(--warn); }
-.card.alert .msg { max-height: 31px; }
-.card.alert .desc { max-height: 14px; }
-.card.alert.input { background: light-dark(#eaf3ff, #202e43); border-color: light-dark(#85b5ec,#719eda); }
-.card.alert.input .msg, .card.alert.input .desc { color: var(--blue); }
-.card.alert.done { background: light-dark(#e4f6ef,#1b352f); border-color: light-dark(#70b7a1,#6fb6a5); }
-.card.alert.done .msg, .card.alert.done .desc { color: var(--codex); }
-.card.alert .x { color: var(--sub); background: var(--track); }
-.card.alert.target { box-shadow: var(--shadow), 0 0 11px color-mix(in srgb, var(--warn) 24%, transparent); }
-.card.alert.input.target { box-shadow: var(--shadow), 0 0 11px color-mix(in srgb, var(--blue) 24%, transparent); }
-.card.alert.done.target { box-shadow: var(--shadow), 0 0 11px color-mix(in srgb, var(--codex) 24%, transparent); }
-.card.working {
-  --glow: light-dark(#7857d6, #b9a4ff);
-  background: color-mix(in srgb, var(--glow) 6%, var(--paper));
-  border-color: color-mix(in srgb, var(--glow) 52%, var(--line));
-}
-.card.working::before {
-  border-radius: inherit;
-  background: color-mix(in srgb, var(--glow) 12%, transparent);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--glow) 45%, transparent),
-              0 0 12px 1px color-mix(in srgb, var(--glow) 32%, transparent);
-  animation: breathe 2.8s ease-in-out infinite;
-}
-.card .spin { border-color: color-mix(in srgb, var(--glow) 26%, transparent); border-top-color: var(--glow); }
-.card:not(.working)::after {
+.card.codex { --brand: var(--codex); }
+.card[data-side="left"]:not(.free-drag) { padding-inline: 26px 13px; }
+.card[data-side="left"]:not(.out,.free-drag) { transform: translateX(calc(39px - 100%)); }
+.card.out { transform: translateX(0); }
+.card.alert { width: 238px; padding-right: 32px; --surface: light-dark(#fff5df,#392e21); border-color: light-dark(#dfa858,#c49356); }
+.card[data-side="left"].alert:not(.free-drag) { padding-inline: 26px 21px; }
+.card.alert.input { --signal: var(--blue); --surface: light-dark(#eaf3ff,#202e43); border-color: light-dark(#85b5ec,#719eda); }
+.card.alert.done { --signal: var(--codex); --surface: light-dark(#e4f6ef,#1b352f); border-color: light-dark(#70b7a1,#6fb6a5); }
+.card.alert.target { box-shadow: var(--shadow), 0 0 11px color-mix(in srgb, var(--signal) 24%, transparent); }
+
+/* 펼친 상태는 제목, 서비스와 폴더, 결과 순이다. 닫힌 탭은 로고와 상태를 함께 남긴다. */
+.card > :not(.tab-mark,.x,.current) { position: relative; transition: opacity .14s; }
+.card:not(.out) > :not(.tab-mark,.x,.current) { opacity: 0; }
+.card .tab-mark {
   position: absolute;
-  left: 4px;
-  top: 50%;
-  transform: translateY(-50%);
-  content: '✳';
-  width: 14px;
-  font-size: 13px;
-  font-weight: 650;
-  text-align: center;
-  color: var(--claude);
+  inset: 0 auto 0 0;
+  width: 27px;
+  display: grid;
+  justify-items: center;
+  align-content: center;
+  gap: 4px;
+  color: var(--brand);
   pointer-events: none;
+  transition: opacity .14s;
 }
-.card.codex:not(.working)::after { content: '›_'; color: var(--codex); font: 700 11px monospace; }
-.card.alert:not(.working)::after { content: '!'; color: var(--warn); font: 700 13px -apple-system,sans-serif; }
-.card.alert.done:not(.working)::after { content: '✓'; color: var(--codex); }
-.card.alert.input:not(.working)::after { content: '?'; color: var(--blue); }
-.card[data-side="left"] {
-  left: -11px;
-  right: auto;
-  padding-inline: 25px 27px;
+.card[data-side="left"] .tab-mark { left: auto; right: 0; }
+.card.out .tab-mark { opacity: 0; }
+.card .brand-logo, .card .tab-logo { display: inline-flex; flex: none; }
+.card .tab-logo svg { width: 17px; height: 17px; }
+.card .name {
+  margin-right: 3px;
+  font-size: 14px;
+  font-weight: 650;
+  line-height: 18px;
+  letter-spacing: -.22px;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
 }
-.card[data-side="left"]:not(.out,.free-drag) { transform: translateX(calc(-1 * var(--peek-x))); }
-.card.codex[data-side="left"] { border-radius: 10px 22px 22px 10px; padding-right: 32px; }
-.card[data-side="left"] .spin { left: auto; right: 6px; }
-.card[data-side="left"]::after { left: auto; right: 4px; }
-.card[data-side="left"] .x { left: 15px; right: auto; }
-.card[data-side="float"] { padding-right: 20px; }
-.card[data-side="float"] .x { right: 4px; }
-.card[data-side="float"].done.folded-done:not(:hover) .msg,
-.card[data-side="float"].done.folded-done:not(:hover) .desc,
-.card[data-side="float"].done.folded-done:not(:hover) .thread-title { display: none; }
-.card[data-side="float"].done.folded-done:not(:hover) { width: max-content; }
+.card:not([data-side="float"],.alert) .name { margin-right: 12px; }
+.card .identity { margin-top: 3px; display: flex; align-items: center; min-width: 0; gap: 5px; }
+.card .identity svg { width: 16px; height: 16px; }
+.card .service { flex: none; color: var(--brand); font-weight: 620; }
+.card .thread-title, .card .err, .card .desc { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.card .thread-title { color: var(--sub); min-width: 0; }
+.card .thread-title::before { content: '/'; opacity: .65; padding-right: 5px; }
+.card .thread-title:empty, .card .err:empty, .card .desc:empty, .card.waiting .status-mark { display: none; }
+.card .err { color: var(--crit); margin-top: 3px; }
+.card .summary { color: var(--signal); min-width: 0; }
+.card .msg, .card .desc {
+  overflow: hidden;
+  max-height: 0;
+  font-size: 12px;
+  line-height: 16px;
+  margin-top: 0;
+  transition: max-height .16s ease, margin-top .16s ease;
+}
+.card .msg { font-weight: 580; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow-wrap: anywhere; }
+.card.alert .msg { max-height: 32px; margin-top: 4px; }
+.card.alert .desc { max-height: 16px; margin-top: 3px; }
+.card.done .summary { display: flex; align-items: baseline; gap: 9px; white-space: nowrap; }
+.card.done .msg { display: block; max-height: 16px; min-width: 0; text-overflow: ellipsis; }
+.card.done .desc { flex: none; max-width: 60%; color: var(--sub); margin-top: 4px; font-variant-numeric: tabular-nums; }
+.card.alert .status-mark::before { content: '!'; font-weight: 700; color: var(--signal); }
+.card.input .status-mark::before { content: '?'; }
+.card.done .msg::before, .card.done .status-mark::before { content: '✓'; font-weight: 700; color: var(--signal); }
+.card.done .msg::before { margin-right: 4px; }
+.card .x {
+  position: absolute;
+  top: 6px;
+  right: 15px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  border: 0;
+  font: 11px/18px -apple-system,sans-serif;
+  padding: 0;
+  color: var(--sub);
+  background: var(--track);
+  cursor: pointer;
+  opacity: 0;
+  pointer-events: none;
+  visibility: hidden;
+  transition: opacity .15s;
+}
+.card:not([data-side="right"]) .x { right: 5px; }
+/* 왼쪽 탭을 잡자마자 숨기기 버튼이 커서 밑을 지나더라도 드래그가 우선한다. */
+.card.out .x { visibility: visible; transition: opacity .15s, visibility 0s .22s; }
+.card[data-side="float"] .x { transition-delay: 0s; }
+.card.out:not(.dragging):is(.preview,:hover) .x, .card.out .x:focus-visible { opacity: 1; pointer-events: auto; }
+.card .x:hover { color: var(--ink); }
+
+/* 완료 표시는 가장자리에서만 접힌다. 고정된 플로팅 카드에서는 내용과 크기를 유지한다. */
 .card.alert.out { z-index: 6; }
 .card.preview { z-index: 7; }
 #ctrl:hover { z-index: 8; }
-.card.dragging, #ctrl.dragging { cursor: grabbing; transition: none; z-index: 20; }
-.card.dragging, #ctrl.dragging, .card.alert:not(.out), .card.done.folded-done,
-#ctrl.out.boing[data-side="float"], .card.alert[data-side="float"]:not(.dragging) { animation: none; }
-.card[data-side="left"].alert.out:not(.dragging,.folded-done),
-#ctrl[data-side="left"].out.boing { animation-name: pop-left; }
-.card.alert.done.out:not(.dragging,.folded-done) { animation-iteration-count: 1; }
+.card.alert.out:not(.dragging,.done,[data-side="float"]) {
+  transform-origin: right center;
+  animation: boing 3s .4s 8;
+}
+.card.alert.out:hover:not(.dragging,.done) { animation-play-state: paused; }
+.card[data-side="left"].alert.out:not(.dragging,.done),
+#ctrl[data-side="left"].out.boing { animation-name: pop-left; transform-origin: left center; }
 @keyframes pop-left {
-  0%, 18%, 34%, 100% { transform: translateX(0); }
+  0%,18%,34%,100% { transform: translateX(0); }
   9% { transform: translateX(15px); }
   24% { transform: translateX(5px); }
 }
+#ctrl.out.boing[data-side="float"] { animation: none; }
+.card.dragging, #ctrl.dragging {
+  cursor: grabbing;
+  transition: padding .2s ease, var(--morph);
+  z-index: 20;
+  box-shadow: 0 9px 22px -5px rgb(10 25 46 / 28%), 0 2px 4px rgb(10 25 46 / 14%);
+}
 @media (prefers-reduced-motion: reduce) {
   .card, .card *, .card::before, #ctrl, #ctrl * { animation: none !important; transition: none !important; }
-  .card.working::before { opacity: .55; }
 }

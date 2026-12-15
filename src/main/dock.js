@@ -1,6 +1,7 @@
 const { BrowserWindow, screen } = require('electron');
 const path = require('path');
 const diag = require('./diag');
+const attachGlass = require('./glass');
 
 // 메인 디스플레이 작업 영역 안에서 카드가 양쪽 가장자리를 자유롭게 오간다.
 // 평소에는 마우스 이벤트를 아래 앱으로 통과시키고(forward로 hover는 감지),
@@ -35,6 +36,7 @@ class Dock {
     this.win.setAlwaysOnTop(true, 'screen-saver');
     this.win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
     this.win.setIgnoreMouseEvents(true, { forward: true });
+    attachGlass(this.win);
     this.win.loadFile(path.join(__dirname, '..', 'renderer', 'dock', 'dock.html'));
     this.win.showInactive();
     this.win.webContents.on('did-finish-load', () => {

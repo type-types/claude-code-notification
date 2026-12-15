@@ -6,8 +6,8 @@ function point([timeStamp, clientX, clientY]) {
   return { timeStamp, clientX, clientY };
 }
 
-function drop(path) {
-  const gesture = Placement.begin(point(path[0]));
+function drop(path, origin) {
+  const gesture = Placement.begin(point(path[0]), origin);
   for (const movement of path.slice(1, -1)) gesture.sample(point(movement));
   return gesture.release(point(path[path.length - 1]), 1000);
 }
@@ -15,6 +15,30 @@ function drop(path) {
 test('a deliberate short horizontal throw docks from either half of the screen', () => {
   assert.equal(drop([[0, 700, 100], [20, 676, 104], [42, 645, 107], [45, 645, 107]]), 'left');
   assert.equal(drop([[0, 250, 100], [20, 278, 102], [42, 310, 106], [45, 310, 106]]), 'right');
+});
+
+test('pulling out a dock card leaves it floating unless released with a deliberate throw', () => {
+  for (const origin of ['left', 'right']) {
+    const x = n => origin === 'left' ? n : 1000 - n;
+    // The card may already be open when the user grabs it away from the tab.
+    for (const grab of [12, 145]) {
+      const pull = (samples) => drop(samples.map(([t, d]) => [t, x(grab + d), 110]), origin);
+      assert.equal(pull([[0,0], [14,30], [30,72], [42,88]]), 'float');
+      assert.equal(pull([[0,0], [44,107], [77,178], [98,238]]), 'float');
+      assert.equal(pull([[0,0], [80,90], [160,184], [226,261]]), 'float');
+      assert.equal(pull([[0,0], [40,94], [86,196], [119,270]]), origin === 'left' ? 'right' : 'left');
+      assert.equal(pull([[0,0], [47,153], [84,267], [139,267]]), 'float');
+    }
+  }
+});
+
+test('floating cards ignore short or moderate strokes and accept a deliberate release', () => {
+  for (const direction of [-1, 1]) {
+    const swipe = samples => drop(samples.map(([t, d]) => [t, 490 + direction * d, 100]), 'float');
+    assert.equal(swipe([[0,0], [18,22], [35,39]]), 'float');
+    assert.equal(swipe([[0,0], [38,28], [87,65]]), 'float');
+    assert.equal(swipe([[0,0], [26,35], [52,75]]), direction < 0 ? 'left' : 'right');
+  }
 });
 
 test('slow placement, a pause, vertical travel, and reversal leave the card floating', () => {

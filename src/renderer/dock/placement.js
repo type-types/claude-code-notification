@@ -3,8 +3,15 @@ const Placement = (() => {
   const sampleWindow = 100;
   const flights = new WeakMap();
 
-  function begin(down) {
+  function edgeAt(x, viewportWidth) {
+    if (x <= edge) return 'left';
+    if (x >= viewportWidth - edge) return 'right';
+    return '';
+  }
+
+  function begin(down, origin) {
     const points = [];
+    const grabX = down.clientX;
     let lastMotion = down.timeStamp;
 
     function sample(event) {
@@ -20,9 +27,9 @@ const Placement = (() => {
     function release(event, viewportWidth) {
       sample(event);
       const end = points[points.length - 1];
-      if (end.x <= edge) return 'left';
-      if (end.x >= viewportWidth - edge) return 'right';
-      if (end.time - lastMotion > 65) return 'float';
+      const side = edgeAt(end.x, viewportWidth);
+      if (side) return side;
+      if (end.time - lastMotion > 50) return 'float';
 
       let start = points[0];
       const cutoff = end.time - sampleWindow;
@@ -32,8 +39,13 @@ const Placement = (() => {
         start = { time: cutoff, x: start.x + ratio * (next.x - start.x), y: start.y + ratio * (next.y - start.y) };
       }
       const dx = end.x - start.x;
-      const speed = Math.abs(dx) / Math.max(12, end.time - start.time);
-      if (Math.abs(dx) < 28 || speed < 0.65) return 'float';
+      const destination = dx < 0 ? 'left' : 'right';
+      const pulledFromDock = (origin === 'left' || origin === 'right') && origin !== destination;
+      // Allow a full card width for pulling an edge tab out to read it.
+      if (pulledFromDock && (end.x - grabX) * Math.sign(dx) < 248) return 'float';
+      const distance = Math.abs(dx);
+      const speed = distance / Math.max(12, end.time - start.time);
+      if (distance < (pulledFromDock ? 88 : 48) || speed < (pulledFromDock ? 1.35 : 0.9)) return 'float';
 
       let verticalTravel = 0;
       let y = start.y;
@@ -41,7 +53,7 @@ const Placement = (() => {
         verticalTravel += Math.abs(points[i].y - y);
         y = points[i].y;
       }
-      if (Math.abs(dx) < verticalTravel * 1.5) return 'float';
+      if (distance < verticalTravel * 1.65) return 'float';
       // A deliberate reversal just before release cancels the earlier throw.
       for (let i = points.length - 2; i >= 0; i--) {
         const finalDx = end.x - points[i].x;
@@ -49,7 +61,7 @@ const Placement = (() => {
         if (Math.sign(finalDx) !== Math.sign(dx)) return 'float';
         break;
       }
-      return dx < 0 ? 'left' : 'right';
+      return destination;
     }
 
     sample(down);
@@ -89,7 +101,7 @@ const Placement = (() => {
     flight.oncancel = finished;
   }
 
-  return { begin, fly, stop };
+  return { begin, edgeAt, fly, stop };
 })();
 
 if (typeof module !== 'undefined' && module.exports) module.exports = Placement;

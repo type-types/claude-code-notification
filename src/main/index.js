@@ -30,7 +30,10 @@ app.whenReady().then(() => {
   dock.create();
   const sessions = new Sessions(cfg, dock);
   const codexRollouts = new CodexRollouts(sessions);
-  codexRollouts.start();
+  // 업데이트 전과 같은 턴에서만 미확인 완료와 숨긴 탭을 복원한다.
+  codexRollouts.start(process.env.CC_NOTIFY_UNREAD_TURNS, process.env.CC_NOTIFY_HIDDEN_TURNS);
+  delete process.env.CC_NOTIFY_UNREAD_TURNS;
+  delete process.env.CC_NOTIFY_HIDDEN_TURNS;
 
   sessions.on('alert', (kind) => {
     sound.play();
@@ -57,8 +60,10 @@ app.whenReady().then(() => {
   startServer(
     cfg.get('port'),
     (evt) => {
-      if (evt.type === 'statusline') usage.ingest(evt);
-      else if (evt.agent === 'codex') codexRollouts.handleHook(evt);
+      if (evt.type === 'statusline') {
+        sessions.updateClaudeTitle(evt);
+        usage.ingest(evt);
+      } else if (evt.agent === 'codex') codexRollouts.handleHook(evt);
       else sessions.handleEvent({ ...evt, event_source: 'hook' });
     },
     () => ({
@@ -70,6 +75,7 @@ app.whenReady().then(() => {
         threadTitle: s.threadTitle || '',
         idleMin: Math.round((Date.now() - s.lastEvent) / 60000),
         desktop: !!s.desktop,
+        hidden: !!s.hiddenAt,
         scanSeen: !!s.scanSeen,
         scanMiss: s.scanMiss || 0,
         alert: s.alert ? s.alert.kind : '',
@@ -241,12 +247,9 @@ function setupIpc(sessions, dock) {
     focusSession(sessions, s);
   });
 
-  // x 버튼: 창 전환 없이 알림만 해소한다 (다른 화면을 보던 중 일단 닫기)
+  // 닫기 버튼은 세션 추적을 유지하고 카드만 숨긴다.
   ipcMain.on('dismiss', (e, key) => {
-    const s = sessions.map.get(key);
-    if (!s) return;
-    diag.log('interaction', 'dismiss clicked', { key, id: s.sessionId, hadAlert: !!s.alert });
-    sessions.resolveAlert(s, 'dismiss_click');
+    if (e.sender === dock.win?.webContents) sessions.hideCard(sessions.map.get(key));
   });
 
   ipcMain.on('set-card-y', (e, map) => {
@@ -286,9 +289,10 @@ function setupIpc(sessions, dock) {
     if (!s) return;
     diag.log('interaction', 'card menu opened', { key, id: s.sessionId, canTerminate: !s.desktop });
     Menu.buildFromTemplate([
-      { label: (s.agent === 'codex' ? 'Codex  ' : 'Claude  ') + s.cwd, enabled: false },
+      ...(s.threadTitle ? [{ label: s.threadTitle, enabled: false }] : []),
+      { label: (s.agent === 'codex' ? 'Codex  ' : 'Claude Code  ') + s.cwd, enabled: false },
       { type: 'separator' },
-      { label: '카드 닫기', click: () => sessions.remove(s.key, 'user_closed_card') },
+      { label: '카드 숨기기', click: () => sessions.hideCard(s) },
       {
         label: s.desktop ? '세션 종료 (앱 스레드는 앱에서 닫기)' : '세션 종료 (터미널 닫기)',
         enabled: !s.desktop,

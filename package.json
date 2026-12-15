@@ -1,12 +1,16 @@
 {
   "name": "claude-code-notification",
-  "version": "0.2.0",
+  "version": "0.2.6",
   "description": "Claude Code notification overlay for macOS",
   "main": "src/main/index.js",
   "scripts": {
+    "build:glass": "node scripts/build-glass.js",
+    "prestart": "npm run build:glass",
     "start": "electron .",
+    "predev": "npm run build:glass",
     "dev": "electron .",
-    "test": "node --test test/*.test.js && electron test/electron-renderer.js && electron test/electron-settings.js && electron test/electron-placement.js",
+    "test": "node --test test/*.test.js && electron test/electron-renderer.js && electron test/electron-settings.js && electron test/electron-placement.js && electron test/electron-hide.js && electron test/electron-glass.js",
+    "prebuild": "npm run build:glass",
     "build": "electron-builder --mac dir"
   },
   "devDependencies": {
@@ -22,6 +26,9 @@
     "files": [
       "src",
       "package.json"
+    ],
+    "extraResources": [
+      { "from": "build/glass.node", "to": "glass.node" }
     ],
     "mac": {
       "category": "public.app-category.developer-tools",

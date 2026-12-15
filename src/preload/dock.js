@@ -2,6 +2,8 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('api', {
   onState: (cb) => ipcRenderer.on('state', (_e, list) => cb(list)),
+  onGlass: (cb) => { ipcRenderer.on('glass-enabled', (_e, enabled, pigment) => cb(enabled, pigment)); },
+  syncGlass: (rects) => ipcRenderer.send('sync-glass', rects),
   focus: (cwd) => ipcRenderer.send('focus', cwd),
   dismiss: (cwd) => ipcRenderer.send('dismiss', cwd),
   menu: (cwd) => ipcRenderer.send('widget-menu', cwd),
