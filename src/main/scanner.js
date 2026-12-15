@@ -1,5 +1,6 @@
 const { execFile } = require('child_process');
 const { sessionKey, normCwd } = require('./sessions');
+const readClaudeUsage = require('./claude-usage');
 
 const SCAN_INTERVAL_MS = 10 * 1000;
 
@@ -36,7 +37,8 @@ const CODEX_VALUE_FLAGS = new Set([
 // 부모 자식으로 둘 다 보이는데, cwd가 같아 하나의 세션으로 합쳐진다.
 // Codex 데스크톱 앱과 ChatGPT.app이 띄우는 app-server, code-mode-host,
 // mcp-server 등은 창이 없는 보조 프로세스라 제외한다.
-function agentOf(cmd) {
+function agentOf(cmd, pid, ppid) {
+  if (readClaudeUsage.ownsPid(pid) || readClaudeUsage.ownsPid(ppid)) return null;
   if (/(^|\/)claude( |$)/.test(cmd)) {
     if (/(^|\/)claude +(daemon|bg-pty-host)( |$)/.test(cmd)) return null;
     if (/--bg-pty-host( |$)/.test(cmd)) return null;
@@ -83,7 +85,7 @@ class Scanner {
       for (const line of out.split('\n')) {
         const m = line.match(/^\s*(\d+)\s+(\d+)\s+(.*)$/);
         if (!m) continue;
-        const agent = agentOf(m[3]);
+        const agent = agentOf(m[3], m[1], m[2]);
         if (agent) {
           agents.set(m[1], agent);
           ppids.set(m[1], m[2]);
@@ -158,7 +160,7 @@ function findSessionProcs(agent, cwd, cb) {
     for (const line of out.split('\n')) {
       const m = line.match(/^\s*(\d+)\s+(\d+)\s+(.*)$/);
       if (!m) continue;
-      if (agentOf(m[3]) === agent) procs.push({ pid: Number(m[1]), ppid: Number(m[2]) });
+      if (agentOf(m[3], m[1], m[2]) === agent) procs.push({ pid: Number(m[1]), ppid: Number(m[2]) });
     }
     if (procs.length === 0) return cb([]);
     execFile(

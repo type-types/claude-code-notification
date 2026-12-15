@@ -1,4 +1,5 @@
 const { execFile } = require('child_process');
+const fs = require('fs');
 
 function esc(s) {
   return String(s).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
@@ -89,7 +90,10 @@ function openCodexThread(threadId, cb) {
   if (typeof threadId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(threadId)) {
     return cb('INVALID_THREAD_ID');
   }
-  execFile('/usr/bin/open', ['-b', 'com.openai.codex', 'codex://threads/' + threadId],
+  // 일부 ChatGPT 앱도 같은 번들 ID를 등록하므로 Codex 설치본을 지정한다.
+  const standardPath = '/Applications/Codex.app';
+  const application = fs.existsSync(standardPath) ? standardPath : 'Codex';
+  execFile('/usr/bin/open', ['-a', application, 'codex://threads/' + threadId],
     { timeout: 8000 }, (err) => cb(err ? 'ERROR' : 'OPEN_REQUESTED'));
 }
 

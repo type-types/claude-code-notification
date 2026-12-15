@@ -1,4 +1,4 @@
-const { app, ipcMain, Menu, systemPreferences } = require('electron');
+const { app, ipcMain, Menu, shell, systemPreferences } = require('electron');
 const path = require('path');
 const os = require('os');
 const Config = require('./config');
@@ -45,7 +45,7 @@ app.whenReady().then(() => {
   // 계단(세션 5%, 주간 10%) 돌파는 패널 펼침과 바운스로 소리 없이,
   // 임계선(80, 95%) 돌파는 소리와 테두리 번쩍임까지 더해 알린다
   const usage = new Usage(cfg);
-  usage.on('update', () => sessions.setUsage(usage.limits));
+  usage.on('update', () => sessions.setUsage(usage.limits, usage.pollError));
   usage.on('step', () => sessions.pulseUsage());
   usage.on('threshold', () => {
     sound.play();
@@ -77,6 +77,7 @@ app.whenReady().then(() => {
       })),
       usage: usage.limits,
       usageAt: usage.at,
+      usageError: usage.pollError,
       diagLog: diag.path(),
       diagnostics: { log: diag.context(), codex: codexRollouts.diagnostics() },
     })
@@ -186,16 +187,21 @@ function killSession(sessions, s) {
 
 function focusSession(sessions, s) {
   const started = Date.now();
+  const clickedAlert = s.alert;
+  const isCurrent = () => sessions.map.get(s.key) === s && s.alert === clickedAlert;
   const resultLog = (strategy, result) => diag.log('interaction', 'focus result',
     { key: s.key, id: s.sessionId, strategy, result, durationMs: Date.now() - started });
+  function finish(strategy, result, errorMessage) {
+    resultLog(strategy, result);
+    if (!isCurrent()) return;
+    if (errorMessage) sessions.setError(s, errorMessage);
+    else if (clickedAlert) sessions.resolveAlert(s, 'card_click');
+  }
   diag.log('interaction', 'focus requested', { key: s.key, id: s.sessionId, hasOrigin: !!s.origin });
   const o = s.origin || {};
   if (s.agent === 'codex' && o.bundleId === 'com.openai.codex') {
     permission.openCodexThread(s.sessionId, (result) => {
-      resultLog('codex_thread', result);
-      if (result !== 'OPEN_REQUESTED' && sessions.map.get(s.key) === s) {
-        sessions.setError(s, '대화를 열 수 없음');
-      }
+      finish('codex_thread', result, result === 'OPEN_REQUESTED' ? '' : '대화를 열 수 없음');
     });
     return;
   }
@@ -206,25 +212,23 @@ function focusSession(sessions, s) {
   if (!isVscode && o.bundleId) {
     // VSC가 아닌 출처(Claude 앱, iTerm 등)는 해당 앱을 앞으로 가져온다
     permission.activateApp(o.bundleId, (result) => {
-      resultLog('activate_app', result);
+      finish('activate_app', result, result === 'OK' ? '' : '앱을 열 수 없음');
     });
     return;
   }
   if (!systemPreferences.isTrustedAccessibilityClient(true)) {
-    resultLog('match_window', 'accessibility_denied');
-    sessions.setError(s, '손쉬운 사용 권한 필요');
+    finish('match_window', 'accessibility_denied', '손쉬운 사용 권한 필요');
     return;
   }
   permission.focus(titleCandidates(s.cwd), (result) => {
+    if (result === 'OK') return finish('match_window', result);
+    if (o.termProgram !== 'vscode') return finish('match_window', result, '창을 찾을 수 없음');
     resultLog('match_window', result);
-    if (result !== 'OK' && sessions.map.has(s.key)) {
-      if (o.termProgram === 'vscode') {
-        // 제목 매칭 실패 시 VSC 앱이라도 앞으로 가져온다
-        permission.activateApp(o.bundleId || 'com.microsoft.VSCode', (result) => resultLog('fallback_activate_app', result));
-      } else {
-        sessions.setError(s, '창을 찾을 수 없음');
-      }
-    }
+    if (!isCurrent()) return;
+    // 앱을 앞으로 가져와 수동으로 세션을 찾을 수 있게 하고 해당 알림을 유지한다.
+    permission.activateApp(o.bundleId || 'com.microsoft.VSCode', (fallback) => {
+      finish('fallback_activate_app', fallback, fallback === 'OK' ? '해당 세션 창을 찾을 수 없음' : '앱을 열 수 없음');
+    });
   });
 }
 
@@ -234,9 +238,6 @@ function setupIpc(sessions, dock) {
     const s = sessions.map.get(key);
     if (!s) return;
     diag.log('interaction', 'card clicked', { key, id: s.sessionId, hadAlert: !!s.alert });
-    // 카드를 클릭했다는 것은 알림을 확인했다는 뜻이므로 함께 해소한다.
-    // x 버튼은 이 동작으로 대체되어 제거했다.
-    if (s.alert) sessions.resolveAlert(s, 'card_click');
     focusSession(sessions, s);
   });
 
@@ -250,6 +251,17 @@ function setupIpc(sessions, dock) {
 
   ipcMain.on('set-card-y', (e, map) => {
     if (map && typeof map === 'object' && !Array.isArray(map)) sessions.setCardY(map);
+  });
+
+  ipcMain.on('set-placement', (e, key, side, x) => {
+    if (e.sender === dock.win?.webContents) sessions.setPlacement(key, side, x);
+  });
+
+  ipcMain.on('open-usage', (e, service) => {
+    if (e.sender !== dock.win?.webContents) return;
+    const url = service === 'gemini' ? 'https://gemini.google.com/' :
+      service === 'claude' ? 'https://claude.ai/settings/usage' : '';
+    if (url) shell.openExternal(url).catch(() => diag.log('usage', 'open failed', { service }));
   });
 
   ipcMain.on('set-ctrl-y', (e, v) => {

@@ -6,9 +6,11 @@ contextBridge.exposeInMainWorld('api', {
   dismiss: (cwd) => ipcRenderer.send('dismiss', cwd),
   menu: (cwd) => ipcRenderer.send('widget-menu', cwd),
   setY: (map) => ipcRenderer.send('set-card-y', map),
+  setPlacement: (key, side, x) => ipcRenderer.send('set-placement', key, side, x),
+  openUsage: (service) => ipcRenderer.send('open-usage', service),
   setCtrlY: (y) => ipcRenderer.send('set-ctrl-y', y),
   setOpacity: (v) => ipcRenderer.send('set-opacity', v),
-  openSettings: () => ipcRenderer.send('open-settings'),
+  openSettings: (anchor) => ipcRenderer.send('open-settings', anchor),
   mouseCapture: (on) => ipcRenderer.send('mouse-capture', on),
   diag: (tag, event, data) => ipcRenderer.send('diag', tag, event, data),
 });

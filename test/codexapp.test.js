@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { execFileSync } = require('child_process');
 
 const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-notify-codexapp-'));
 process.env.CODEX_HOME = tempHome;
@@ -37,6 +38,11 @@ function append(file, payload) {
 }
 
 test.after(() => fs.rmSync(tempHome, { recursive: true, force: true }));
+test.beforeEach(() => {
+  fs.rmSync(day, { recursive: true, force: true });
+  fs.mkdirSync(day, { recursive: true });
+  fs.rmSync(path.join(tempHome, 'state_5.sqlite'), { force: true });
+});
 
 test('desktop threads become cards from the rollout file, CLI threads are ignored', async (t) => {
   const sessions = new Sessions(new Config(), { send() {} });
@@ -84,6 +90,72 @@ test('desktop threads become cards from the rollout file, CLI threads are ignore
   // 기록이 사라지면(보관) 카드도 사라진다
   fs.rmSync(desktop);
   await watcher.poll(false);
+  assert.equal(sessions.map.size, 0);
+});
+
+test('an incomplete or long header can finish after discovery without replaying past events', async (t) => {
+  const sessions = new Sessions(new Config(), { send() {} });
+  const alerts = [];
+  sessions.on('alert', (kind) => alerts.push(kind));
+  const watcher = new CodexRollouts(sessions);
+  t.after(() => {
+    clearInterval(sessions.staleTimer);
+    watcher.stop();
+  });
+
+  const long = rollout('long', 'Codex Desktop', '/work/long', 'long', { padding: '한'.repeat(35000) });
+  append(long, { type: 'task_complete' });
+  const late = rollout('late', 'Codex Desktop', '/work/late', 'late');
+  const metadata = fs.readFileSync(late, 'utf8').trimEnd();
+  fs.truncateSync(late, 0);
+  await watcher.poll(true);
+  assert.ok(sessions.byId.has('codex:long'), 'restore sessions with a header larger than 64 KiB');
+  assert.deepEqual(alerts, [], 'restoring previous completions is silent');
+  assert.equal(sessions.byId.has('codex:late'), false);
+
+  fs.appendFileSync(late, metadata);
+  await watcher.poll(false);
+  assert.equal(sessions.byId.has('codex:late'), false, 'wait for the metadata newline');
+  fs.appendFileSync(late, '\n');
+  append(late, { type: 'task_started' });
+  append(late, { type: 'task_complete' });
+  await watcher.poll(false);
+  await watcher.poll(false);
+  assert.ok(sessions.byId.has('codex:late'));
+  assert.deepEqual(alerts, ['done'], 'a completion written after startup alerts exactly once');
+
+  const live = rollout('live', 'Codex Desktop', '/work/live', 'live');
+  const liveMeta = fs.readFileSync(live);
+  fs.writeFileSync(live, liveMeta.subarray(0, 10));
+  await watcher.poll(false);
+  fs.appendFileSync(live, liveMeta.subarray(10));
+  append(live, { type: 'task_started' });
+  append(live, { type: 'task_complete' });
+  await watcher.poll(false);
+  assert.ok(sessions.byId.has('codex:live'));
+  assert.deepEqual(alerts, ['done', 'done']);
+});
+
+test('polls skip unchanged incomplete headers and permanently exclude invalid or oversized headers', async (t) => {
+  const sessions = new Sessions(new Config(), { send() {} });
+  const watcher = new CodexRollouts(sessions);
+  t.after(() => {
+    clearInterval(sessions.staleTimer);
+    watcher.stop();
+  });
+  const reads = t.mock.method(watcher, 'readMeta');
+  const pending = path.join(day, 'rollout-pending.jsonl');
+  fs.writeFileSync(pending, '{');
+  const oversized = path.join(day, 'rollout-large.jsonl');
+  fs.writeFileSync(oversized, Buffer.alloc(4 * 1024 * 1024, 32));
+  const invalid = path.join(day, 'rollout-malformed.jsonl');
+  fs.writeFileSync(invalid, 'bad json\n');
+  await watcher.poll(true);
+  assert.equal(reads.mock.callCount(), 3);
+  fs.appendFileSync(oversized, '\n');
+  append(invalid, { type: 'task_started' });
+  await watcher.poll(false);
+  assert.equal(reads.mock.callCount(), 3);
   assert.equal(sessions.map.size, 0);
 });
 
@@ -141,4 +213,109 @@ test('isSubagent recognises each marker on its own', () => {
   assert.equal(isSubagent({ source: { subagent: {} } }), true);
   assert.equal(isSubagent({ source: 'exec' }), false);
   assert.equal(isSubagent(null), false);
+});
+
+function sql(query) {
+  return execFileSync('/usr/bin/sqlite3', [path.join(tempHome, 'state_5.sqlite'), query], { encoding: 'utf8' });
+}
+
+test('only stored user conversations accept hooks and each card carries its current conversation name', async (t) => {
+  const logs = [];
+  t.mock.method(console, 'log', (line) => logs.push(String(line)));
+  const sent = [];
+  const alerts = [];
+  const sessions = new Sessions(new Config(), { send: (state) => sent.push(state) });
+  sessions.on('alert', (kind) => alerts.push(kind));
+  const watcher = new CodexRollouts(sessions);
+  t.after(() => { clearInterval(sessions.staleTimer); watcher.stop(); });
+  sql(`CREATE TABLE threads (id TEXT PRIMARY KEY, name TEXT, cwd TEXT, originator TEXT, thread_source TEXT, archived INTEGER, rollout_path TEXT);
+    INSERT INTO threads (id, name, cwd, originator, thread_source, archived) VALUES
+      ('one', '설정 화면 개선', '/work/shared', 'Codex Desktop', 'user', 0),
+      ('two', '알림 오류 수정', '/work/shared', 'Codex Desktop', 'user', 0),
+      ('child', '내부 작업', '/work/shared', 'Codex Desktop', 'subagent', 0),
+      ('archived', '보관된 작업', '/work/shared', 'Codex Desktop', 'user', 1),
+      ('unopened', '다른 대화', '/work/shared', 'Codex Desktop', 'user', 0),
+      ('cli', 'CLI 작업', '/work/cli', 'codex-tui', 'user', 0);`);
+  rollout('one', 'Codex Desktop', '/work/shared', 'one');
+  const secondFile = rollout('two', 'Codex Desktop', '/work/shared', 'two');
+  append(secondFile, { type: 'task_started', started_at: Math.floor(Date.now() / 1000) - 30 });
+  append(secondFile, { type: 'task_complete' });
+  rollout('child', 'Codex Desktop', '/work/shared', 'child', { thread_source: 'subagent' });
+  rollout('archived', 'Codex Desktop', '/work/shared', 'archived');
+  await watcher.poll(true);
+  assert.equal(sessions.map.size, 2, 'one card for each non-archived user conversation');
+  assert.deepEqual(sent.at(-1).cards.map((c) => [c.name, c.threadTitle]), [
+    ['shared', '설정 화면 개선'], ['shared', '알림 오류 수정'],
+  ]);
+  const one = sessions.byId.get('codex:one');
+  const key = one.key;
+  for (const id of ['temporary', 'child', 'archived']) {
+    for (const type of ['session_start', 'user_prompt_submit', 'pre_tool_use', 'stop', 'session_end']) {
+      await watcher.handleHook({ agent: 'codex', type, cwd: '/work/shared', session_id: id,
+        message: '__PRIVATE_LOG_TEST__', tool_input: { command: '__PRIVATE_LOG_TEST__' } });
+    }
+  }
+  assert.equal(sessions.map.size, 2, 'temporary and internal hooks cannot create or remove user cards');
+  await watcher.handleHook({ agent: 'codex', type: 'stop', cwd: '/work/shared', session_id: 'one', thread_source: 'subagent' });
+  assert.equal(one.alert, null, 'a child hook carrying its parent session id does not complete the parent');
+  await watcher.handleHook({ agent: 'codex', type: 'session_end', cwd: '/work/shared', session_id: 'unopened' });
+  assert.equal(sessions.map.size, 2, 'ending a known thread with no card leaves other cards alone');
+  await watcher.handleHook({ agent: 'codex', type: 'user_prompt_submit', cwd: '/work/shared/subdir', session_id: 'one' });
+  await watcher.handleHook({ agent: 'codex', type: 'stop', cwd: '/work/shared', session_id: 'one' });
+  assert.equal(sessions.map.size, 2, 'rollout and hook events share the same conversation card');
+  assert.equal(one.cwd, '/work/shared');
+  assert.equal(one.desktop, true);
+  assert.equal(one.origin.bundleId, 'com.openai.codex');
+  assert.equal(one.alert.kind, 'done');
+  assert.equal(sessions.byId.get('codex:two').alert, null, 'completion belongs to its own conversation');
+  const lastEvent = one.lastEvent;
+  sql("UPDATE threads SET name='설정 창 개선 완료' WHERE id='one';");
+  await watcher.poll(false);
+  assert.equal(one.key, key, 'renaming keeps card identity');
+  assert.equal(one.lastEvent, lastEvent, 'metadata polling does not keep idle conversations alive');
+  assert.equal(sent.at(-1).cards.find((c) => c.key === key).threadTitle, '설정 창 개선 완료');
+  sql("UPDATE threads SET archived=1 WHERE id='two';");
+  await watcher.poll(false);
+  assert.equal(sessions.map.size, 1, 'archiving removes the matching card even if the rollout remains');
+  const alertCount = alerts.length;
+  sql("UPDATE threads SET archived=0 WHERE id='two';");
+  await watcher.poll(false);
+  assert.equal(sessions.map.size, 2, 'unarchiving restores its conversation card');
+  assert.equal(alerts.length, alertCount, 'unarchiving does not replay old completion alerts');
+  assert.equal(sessions.byId.get('codex:two').alert, null, 'restored history remains acknowledged');
+  await watcher.handleHook({ agent: 'codex', type: 'session_start', cwd: '/work/cli', session_id: 'cli' });
+  assert.equal(sessions.byId.get('codex:cli').desktop, undefined, 'stored CLI conversations still accept hooks');
+
+  const oldDir = path.join(tempHome, 'sessions', '2026', '01', '01');
+  fs.mkdirSync(oldDir, { recursive: true });
+  const oldFile = path.join(oldDir, 'rollout-old-one.jsonl');
+  fs.renameSync(path.join(day, 'rollout-2026-09-23T00-00-00-one.jsonl'), oldFile);
+  sql("UPDATE threads SET rollout_path='" + oldFile.replace(/'/g, "''") + "' WHERE id='one';");
+  for (const d of ['24', '25', '26']) fs.mkdirSync(path.join(tempHome, 'sessions', '2026', '09', d), { recursive: true });
+  await watcher.poll(false);
+  assert.ok(sessions.byId.has('codex:one'), 'an active old conversation survives the recent date directory limit');
+  const decisions = logs.filter((line) => line.includes('[codexapp] hook decision '));
+  assert.ok(decisions.some((line) => line.includes('unrecognized_thread') && line.includes('temporary')));
+  assert.ok(decisions.map((line) => JSON.parse(line.slice(line.indexOf('{'))))
+    .some((entry) => entry.reason === 'archived' && entry.id === 'archived'));
+  assert.equal(decisions.filter((line) => line.includes('"id":"temporary"')).length, 1,
+    'repeated tool events from the same excluded session log its decision once');
+  assert.ok(logs.some((line) => line.includes('[sessions] card created ')));
+  assert.ok(logs.some((line) => line.includes('[sessions] card removed ') && line.includes('archived')));
+  assert.equal(logs.some((line) => line.includes('__PRIVATE_LOG_TEST__')), false,
+    'diagnostics do not retain hook message or tool input');
+  const diagnostics = watcher.diagnostics();
+  assert.ok(diagnostics.hooks.ignored >= 15);
+  assert.ok(diagnostics.lastPollAt > 0);
+  sql('ALTER TABLE threads RENAME TO unavailable_threads;');
+  await watcher.poll(false);
+  await watcher.poll(false);
+  const failures = logs.filter((line) => line.includes('[codexapp] metadata status ') && line.includes('unavailable'));
+  assert.equal(failures.length, 1, 'persistent metadata failure logs once until its state changes');
+  assert.equal(watcher.diagnostics().metadata.reason, 'sqlite_error');
+  assert.match(watcher.diagnostics().metadata.detail, /no such table/);
+  assert.equal(sessions.byId.get('codex:one').threadTitle, '설정 창 개선 완료', 'metadata failure preserves last known title');
+  sql('ALTER TABLE unavailable_threads RENAME TO threads;');
+  await watcher.poll(false);
+  assert.equal(watcher.diagnostics().metadata.status, 'available', 'diagnostics expose recovery');
 });

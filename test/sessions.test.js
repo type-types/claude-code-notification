@@ -20,6 +20,40 @@ function createSessions() {
   return new Sessions(new Config(), dock);
 }
 
+test('panel and session positions persist independently with validated coordinates', (t) => {
+  const sessions = createSessions();
+  t.after(() => clearInterval(sessions.staleTimer));
+  const { key } = sessions.ensure('claude', '/work/p', 'a');
+  let state;
+  sessions.dock.send = value => { state = value; };
+  sessions.setPlacement(key, 'float', 0.47);
+  sessions.setPlacement('__ctrl', 'left', 0);
+  sessions.setPlacement(key, 'float', NaN);
+  sessions.setPlacement(key, 'bottom', 0);
+  sessions.setPlacement('missing', 'left', 0);
+  sessions.setOpacity(0.62);
+  sessions.refresh();
+  assert.deepEqual(state.cards[0].placement, { side: 'float', x: 0.47 });
+  assert.deepEqual(state.ctrlPlacement, { side: 'left' });
+  assert.equal(state.opacity, 0.62);
+  sessions.setPlacement(key, 'right', 1);
+  sessions.setPlacement('__ctrl', 'float', 5);
+  assert.deepEqual(sessions.cfg.get('placements'), { __ctrl: { side: 'float', x: 1 } });
+});
+
+test('a failed Claude lookup preserves the other usage values until recovery', (t) => {
+  const sessions = createSessions();
+  t.after(() => clearInterval(sessions.staleTimer));
+  let state;
+  sessions.dock.send = value => { state = value; };
+  const limits = [{ key: 'codex:primary', percent: 21 }];
+  sessions.setUsage(limits, 'login');
+  assert.equal(state.usageError, 'login');
+  assert.deepEqual(state.usage, limits);
+  sessions.setUsage(limits);
+  assert.equal(state.usageError, '');
+});
+
 test('same-directory Codex hook sessions keep independent cards and lifecycle', (t) => {
   const sessions = createSessions();
   t.after(() => clearInterval(sessions.staleTimer));
@@ -36,6 +70,9 @@ test('same-directory Codex hook sessions keep independent cards and lifecycle', 
   sessions.handleEvent({ type: 'stop', agent: 'codex', cwd, session_id: 'two' });
   assert.equal(sessions.byId.get(sessionIdKey('codex', 'two')).alert.kind, 'done');
   assert.equal(sessions.byId.get(sessionIdKey('codex', 'one')).alert, null);
+
+  sessions.handleEvent({ type: 'session_end', agent: 'codex', cwd, session_id: 'unknown' });
+  assert.equal(sessions.map.size, 2, 'an unknown session end cannot remove another conversation');
 
   sessions.handleEvent({ type: 'session_end', agent: 'codex', cwd, session_id: 'one' });
   assert.equal(sessions.map.size, 1);

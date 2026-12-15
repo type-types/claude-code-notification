@@ -397,9 +397,9 @@ class Sessions extends EventEmitter {
     this.emit('pending-changed');
   }
 
-  // 플랜 사용량 표시 데이터 (usage.js가 statusline 이벤트로 갱신). null이면 표시 안 함.
-  setUsage(limits) {
+  setUsage(limits, error = '') {
     this.usage = limits;
+    this.usageError = error;
     this.refresh();
   }
 
@@ -486,6 +486,17 @@ class Sessions extends EventEmitter {
     this.cfg.set('cardY', cur);
   }
 
+  // 기존 cardY와 ctrlY는 유지한다. 가로 위치는 작업 영역의 가용 폭에 대한 비율이다.
+  setPlacement(key, side, x) {
+    if (key !== '__ctrl' && !this.map.has(key)) return;
+    if (!['left', 'right', 'float'].includes(side)) return;
+    if (side === 'float' && !Number.isFinite(x)) return;
+    const placements = { ...this.cfg.get('placements') };
+    if (side === 'right') delete placements[key];
+    else placements[key] = side === 'left' ? { side } : { side, x: Math.max(0, Math.min(1, x)) };
+    this.cfg.set('placements', placements);
+  }
+
   // 컨트롤 패널 세로 위치. 카드 위치와 같은 이유로 저장만 한다
   setCtrlY(v) {
     v = Number(v);
@@ -568,6 +579,7 @@ class Sessions extends EventEmitter {
   refresh() {
     const names = computeDisplayNames([...new Set([...this.map.values()].map((s) => s.cwd))]);
     const ys = this.cfg.get('cardY') || {};
+    const placements = this.cfg.get('placements') || {};
     const now = Date.now();
     const target = this.alertTarget();
     const cards = [...this.map.values()].map((s) => ({
@@ -592,13 +604,16 @@ class Sessions extends EventEmitter {
       err: s.err,
       stale: !s.alert && now - s.lastEvent > STALE_MS,
       y: typeof ys[s.key] === 'number' ? ys[s.key] : null,
+      placement: placements[s.key],
     }));
     const ctrlY = this.cfg.get('ctrlY');
     this.dock.send({
       cards,
       ctrlY: typeof ctrlY === 'number' && isFinite(ctrlY) ? ctrlY : 14,
+      ctrlPlacement: placements.__ctrl,
       opacity: this.cfg.get('opacity') || 1,
       usage: this.usage,
+      usageError: this.usageError || '',
       usagePulse: this.usagePulse || 0,
     });
   }

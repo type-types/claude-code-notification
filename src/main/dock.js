@@ -2,9 +2,7 @@ const { BrowserWindow, screen } = require('electron');
 const path = require('path');
 const diag = require('./diag');
 
-const DOCK_W = 272;
-
-// 화면 오른쪽 가장자리에 상주하는 단일 도크 창. 모든 세션 카드를 담는다.
+// 메인 디스플레이 작업 영역 안에서 카드가 양쪽 가장자리를 자유롭게 오간다.
 // 평소에는 마우스 이벤트를 아래 앱으로 통과시키고(forward로 hover는 감지),
 // 커서가 카드 위에 있을 때만 renderer의 요청으로 이벤트를 받는다.
 class Dock {
@@ -19,10 +17,7 @@ class Dock {
     // macOS가 앱을 활성화해서 앞에 있던 창의 키보드 포커스를 뺏는다 (실측 확인)
     this.win = new BrowserWindow({
       show: false,
-      x: wa.x + wa.width - DOCK_W,
-      y: wa.y,
-      width: DOCK_W,
-      height: wa.height,
+      ...wa,
       frame: false,
       transparent: true,
       resizable: false,
@@ -47,12 +42,16 @@ class Dock {
       this.send(this.lastList);
     });
     this.win.webContents.on('render-process-gone', (_event, details) => {
+      this.setMouseCapture(false);
       diag.log('renderer', 'process gone', { reason: details.reason, exitCode: details.exitCode });
     });
     this.win.webContents.on('did-fail-load', (_event, code, _description, _url, mainFrame) => {
       if (mainFrame) diag.log('renderer', 'load failed', { code });
     });
-    this.win.on('unresponsive', () => diag.log('renderer', 'unresponsive'));
+    this.win.on('unresponsive', () => {
+      this.setMouseCapture(false);
+      diag.log('renderer', 'unresponsive');
+    });
     this.win.on('responsive', () => diag.log('renderer', 'responsive'));
     diag.log('dock', 'created', { bounds: this.win.getBounds(), scaleFactor: screen.getPrimaryDisplay().scaleFactor });
     screen.on('display-metrics-changed', () => this.layout());
@@ -63,7 +62,7 @@ class Dock {
   layout() {
     if (!this.win || this.win.isDestroyed()) return;
     const wa = screen.getPrimaryDisplay().workArea;
-    this.win.setBounds({ x: wa.x + wa.width - DOCK_W, y: wa.y, width: DOCK_W, height: wa.height });
+    this.win.setBounds(wa);
     diag.log('dock', 'display layout changed', { bounds: this.win.getBounds() });
   }
 

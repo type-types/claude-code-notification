@@ -30,11 +30,11 @@ function stop(usage) {
 
 test.after(() => fs.rmSync(tempHome, { recursive: true, force: true }));
 
-test('expired Codex snapshots stay reset and do not cross thresholds', () => {
+test('expired Codex snapshots retain their measured percentage and reset deadline', () => {
   const usage = new Usage(new Config());
   let thresholds = 0;
   usage.on('threshold', () => thresholds++);
-  usage.lastPercent['codex:session'] = 0;
+  usage.lastPercent['codex:primary'] = 0;
 
   usage.codexApply({
     primary: {
@@ -44,7 +44,9 @@ test('expired Codex snapshots stay reset and do not cross thresholds', () => {
     },
   });
 
-  assert.equal(usage.limits[0].percent, 0);
+  assert.equal(usage.limits[0].percent, 85);
+  assert.equal(usage.limits[0].expired, true);
+  assert.ok(Date.parse(usage.limits[0].resetsAt) < Date.now());
   assert.equal(thresholds, 0);
   stop(usage);
 });
@@ -71,7 +73,7 @@ test('rollout tail skips trailing rate_limits lines whose windows are null', () 
   fs.mkdirSync(day, { recursive: true });
   const file = path.join(day, 'rollout-2026-09-23T00-00-00-test.jsonl');
   const future = Math.floor(Date.now() / 1000) + 3600;
-  const line = (rl) => JSON.stringify({ type: 'event_msg', payload: { type: 'token_count', rate_limits: rl } });
+  const line = (rl) => JSON.stringify({ timestamp: new Date().toISOString(), type: 'event_msg', payload: { type: 'token_count', rate_limits: rl } });
   fs.writeFileSync(
     file,
     [
@@ -102,7 +104,7 @@ test('last usage is saved to config and restored on next start', () => {
   stop(usage);
 
   const again = new Usage(cfg);
-  again.poll = () => {}; // 키체인과 네트워크는 건드리지 않는다
+  again.poll = () => {}; // 실제 CLI를 호출하지 않는다
   let updates = 0;
   again.on('update', () => updates++);
   again.start();
@@ -114,7 +116,7 @@ test('last usage is saved to config and restored on next start', () => {
   stop(again);
 });
 
-test('usage API session and weekly entries fill in when statusline is absent', () => {
+test('fallback session and weekly entries fill in when statusline is absent', () => {
   const usage = new Usage(new Config());
   usage.schedule = () => {};
   const future = new Date(Date.now() + 3600e3).toISOString();
@@ -156,4 +158,156 @@ test('primary and secondary limits keep independent threshold history', () => {
   assert.equal(new Set(usage.limits.map((limit) => limit.key)).size, 2);
   assert.equal(thresholds, 0, 'unchanged values do not repeat threshold alerts');
   stop(usage);
+});
+
+test('each Claude window retains its source and observation time on partial or invalid reports', (t) => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const usage = new Usage(new Config());
+  usage.schedule = () => {};
+  const reset = Math.floor(now / 1000) + 3600;
+  usage.ingest({ rate_limits: { seven_day: { used_percentage: 42, resets_at: reset } } });
+  const weeklyTime = now;
+  now += 60000;
+  usage.pollApply({ limits: [
+    { kind: 'session', percent: 0, resets_at: reset },
+    { kind: 'weekly_all', percent: 70, resets_at: reset },
+  ] });
+  now += 60000;
+  for (const value of [null, '', true, Infinity, -1, 101]) {
+    usage.ingest({ rate_limits: { five_hour: { used_percentage: value, resets_at: reset } } });
+  }
+  usage.ingest({ rate_limits: { seven_day: { used_percentage: 0, resets_at: 'not a date' } } });
+  assert.deepEqual(usage.limits.map((l) => [l.percent, l.asOf, l.expired]),
+    [[0, weeklyTime + 60000, false], [42, weeklyTime, false]]);
+  now += 3600e3;
+  usage.expire();
+  assert.deepEqual(usage.limits.map((l) => [l.percent, l.asOf, l.expired]),
+    [[0, weeklyTime + 60000, true], [42, weeklyTime, true]]);
+});
+
+test('Codex selects each latest main window by event time across changing and unchanged tails', () => {
+  const day = path.join(tempHome, 'sessions', '2026', '09', '24');
+  fs.mkdirSync(day, { recursive: true });
+  const now = Date.now();
+  function line(ago, percent, bucket = 'codex', field = 'secondary') {
+    return JSON.stringify({ type: 'event_msg', timestamp: new Date(now - ago).toISOString(), payload: {
+      type: 'token_count', rate_limits: { limit_id: bucket, [field]: {
+        used_percent: percent, window_minutes: field === 'primary' ? 300 : 10080, resets_at: (now + 1000000) / 1000,
+      } },
+    } }) + '\n';
+  }
+  const a = path.join(day, 'rollout-a.jsonl'), b = path.join(day, 'rollout-b.jsonl');
+  fs.writeFileSync(a, line(120000, 29) + line(30000, 97, 'premium') + line(10000, 33, 'codex', 'primary'));
+  fs.writeFileSync(b, 'no snapshot\n');
+  const usage = new Usage(new Config());
+  try {
+    usage.codexPoll();
+    assert.deepEqual(usage.limits.map((l) => [l.percent, l.asOf]), [[33, now - 10000], [29, now - 120000]]);
+    fs.appendFileSync(b, line(300000, 84) + line(1000, 101));
+    usage.codexPoll();
+    assert.equal(usage.at.codex, now - 10000);
+    fs.appendFileSync(b, line(500, 41));
+    usage.codexPoll();
+    assert.deepEqual(usage.limits.map((l) => l.percent), [33, 41]);
+    assert.equal(usage.at.codex, now - 500);
+    fs.appendFileSync(a, 'neutral event\n');
+    usage.codexPoll();
+    assert.equal(usage.at.codex, now - 500, 'file activity does not freshen quota data');
+  } finally {
+    stop(usage);
+    fs.rmSync(day, { recursive: true, force: true });
+  }
+});
+
+test('legacy zero with no reset stays historical and cannot produce a new threshold alert', () => {
+  const cfg = new Config();
+  cfg.set('usageCache', { base: [{ key: 'session', label: '세션', percent: 0, resetsAt: '' }], at: { base: 777 } });
+  const usage = new Usage(cfg);
+  let thresholds = 0;
+  usage.on('threshold', () => thresholds++);
+  usage.apply();
+  assert.deepEqual([usage.limits[0].asOf, usage.limits[0].expired], [777, true]);
+  usage.ingest({ rate_limits: { five_hour: { used_percentage: 96, resets_at: Date.now() + 3600000 } } });
+  assert.equal(usage.limits[0].expired, false);
+  assert.equal(thresholds, 0);
+});
+
+test('fallback failure updates an empty panel once and a successful report clears it', () => {
+  let reply;
+  const usage = new Usage(new Config(), (callback) => callback(...reply));
+  usage.schedule = () => {};
+  const errors = [];
+  usage.on('update', () => errors.push(usage.pollError));
+  reply = ['login'];
+  usage.poll();
+  usage.pollFail('login');
+  assert.equal(usage.limits, null);
+  assert.deepEqual(errors, ['login']);
+  usage.pollFail('sensitive data must never become a displayed error');
+  usage.pollApply({ limits: [{ kind: 'weekly_all', percent: 54, resets_at: Date.now() + 6000000 }] });
+  assert.deepEqual(errors, ['login', 'network', '']);
+  assert.equal(usage.limits[0].key, 'weekly_all');
+});
+
+test('429 and rolling three requests per hour survive midnight and process restarts', (t) => {
+  let now = new Date(2026, 11, 17, 23, 25).getTime();
+  t.mock.method(Date, 'now', () => now);
+  const cfg = new Config();
+  const called = [];
+  let outcome = 'no usage';
+  function restart() {
+    const usage = new Usage(cfg, (done) => { called.push(now); done(outcome); });
+    usage.schedule = () => {};
+    usage.poll();
+  }
+  restart();
+  now += 15 * 60000;
+  restart();
+  now += 15 * 60000;
+  outcome = 'http 429';
+  restart();
+  assert.equal(called.length, 3);
+  now += 3 * 60000;
+  restart();
+  now += 3 * 60000;
+  restart();
+  assert.equal(called.length, 3, '00:01 is too early to discard yesterday’s recent requests');
+  now += 25 * 60000;
+  outcome = 'no usage';
+  restart();
+  assert.equal(called.length, 4);
+});
+
+test('an official CLI report can confirm zero with no reset and omit a previous model allowance', (t) => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const usage = new Usage(new Config());
+  usage.schedule = () => {};
+  usage.pollApply({ limits: [
+    { kind: 'weekly_scoped', scope: { model: { display_name: 'Example' } }, percent: 5, resets_at: now + 500000 },
+    { kind: 'weekly_all', percent: 12, resets_at: now + 500000 },
+  ] });
+  assert.equal(usage.models.length, 1);
+  usage.pollApply({ limits: [{ kind: 'weekly_all', percent: 0, resets_at: null }] });
+  assert.deepEqual(usage.limits.map((l) => [l.key, l.percent, l.expired]), [['weekly_all', 0, false]]);
+  now += 3 * 3600000;
+  usage.expire();
+  assert.equal(usage.limits[0].expired, true);
+});
+
+test('a last-call-only cache waits exactly as long as the conservative rolling limit requires', (t) => {
+  const last = Date.now();
+  let now = last + 16 * 60000;
+  t.mock.method(Date, 'now', () => now);
+  const cfg = new Config();
+  cfg.set('usageLastPoll', last);
+  let calls = 0;
+  const usage = new Usage(cfg, () => calls++);
+  usage.schedule = () => {};
+  usage.poll();
+  assert.equal(calls, 0);
+  now = last + 31 * 60000;
+  usage.poll();
+  assert.equal(calls, 1);
 });

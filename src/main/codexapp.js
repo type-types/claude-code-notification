@@ -36,7 +36,8 @@ const DAY_DIRS = 3;
 // 이 시간 안에 기록이 갱신된 스레드만 살아 있는 세션으로 본다. 앱은 스레드를
 // 며칠씩 열어 두므로 마지막 활동 기준으로 자른다
 const LIVE_MS = 3 * 60 * 60 * 1000;
-const HEAD_BYTES = 64 * 1024;
+const HEADER_CHUNK_BYTES = 64 * 1024;
+const MAX_HEADER_BYTES = 4 * 1024 * 1024;
 const TAIL_BYTES = 512 * 1024;
 const BUNDLE_ID = 'com.openai.codex';
 
@@ -282,14 +283,16 @@ class CodexRollouts {
       if (now - f.mtime > LIVE_MS) continue;
       seen.add(f.file);
       let st = this.files.get(f.file);
-      if (!st || (st.archived && !this.threads.get(st.id)?.archived)) {
-        st = this.open(f, initial || !!st?.archived);
+      const changed = st && (f.size !== st.size || f.mtime !== st.mtime);
+      if (!st || (st.pending && changed) || (st.archived && !this.threads.get(st.id)?.archived)) {
+        const scanned = st?.pending && f.size > st.size ? st.scanned : 0;
+        st = this.open(f, initial || !!st?.archived, scanned);
         this.files.set(f.file, st);
       } else if (!st.ignored && this.threads.get(st.id)?.archived) {
         this.close(st, 'archived');
         st.ignored = true;
         st.archived = true;
-      } else if (!st.ignored && (f.size !== st.size || f.mtime !== st.mtime)) {
+      } else if (!st.ignored && changed) {
         this.readNew(st, f);
       }
     }
@@ -308,11 +311,13 @@ class CodexRollouts {
   // 파일 머리에서 session_meta를 읽어 데스크톱 스레드인지 판정하고 카드를 만든다.
   // initial(앱 시작 시 이미 있던 파일)이면 꼬리로 현재 상태만 잡고 알림은 내지
   // 않는다. 실행 중에 새로 생긴 파일은 처음부터 이벤트로 처리한다
-  open(f, initial) {
-    const meta = this.readMeta(f.file);
-    if (!meta || !isDesktop(meta.originator) || !meta.cwd) {
-      if (!meta || !meta.cwd) diag.log('codexapp', 'rollout ignored',
-        { file: path.basename(f.file), reason: !meta ? 'invalid_metadata' : 'missing_directory' });
+  open(f, initial, scanned) {
+    const meta = this.readMeta(f, scanned);
+    // 첫 줄을 쓰는 중이면 다음 변경부터 이어 읽는다. 이후 기록되는 턴은 실시간 이벤트다.
+    if (meta.pending) return { ...meta, ignored: true, size: f.size, mtime: f.mtime };
+    if (meta.reason || !isDesktop(meta.originator) || !meta.cwd) {
+      if (meta.reason || !meta.cwd) diag.log('codexapp', 'rollout ignored',
+        { file: path.basename(f.file), reason: meta.reason || 'missing_directory' });
       return { ignored: true };
     }
     if (meta.subagent) {
@@ -329,7 +334,7 @@ class CodexRollouts {
       originator: meta.originator,
       mtime: f.mtime,
       size: f.size,
-      offset: 0,
+      offset: meta.headerEnd,
       partial: '',
       working: false,
       turnStartedAt: 0,
@@ -338,37 +343,51 @@ class CodexRollouts {
     this.emit(st, { type: 'session_start' });
     if (initial) {
       // 꼬리에서 마지막 턴 상태만 복원한다 (지난 완료 알림을 다시 울리지 않는다)
-      const start = Math.max(0, f.size - TAIL_BYTES);
+      const start = Math.max(meta.headerEnd, f.size - TAIL_BYTES);
       const text = this.readRange(f.file, start, f.size);
       const lines = text.split('\n');
+      st.partial = lines.pop() || '';
       for (const line of lines) this.handle(st, line, false);
       if (st.working) this.emit(st, { type: 'user_prompt_submit', turn_started_at: st.turnStartedAt });
       st.offset = f.size;
-      st.partial = '';
     } else {
       this.readNew(st, f);
     }
     return st;
   }
 
-  readMeta(file) {
-    const text = this.readRange(file, 0, HEAD_BYTES);
-    const nl = text.indexOf('\n');
-    if (nl < 0) return null;
+  readMeta({ file, size }, offset = 0) {
+    const limit = Math.min(size, MAX_HEADER_BYTES);
+    let fd;
     try {
-      const obj = JSON.parse(text.slice(0, nl));
-      if (!obj || obj.type !== 'session_meta' || !obj.payload) return null;
-      const p = obj.payload;
-      // 서브에이전트 파일의 session_id는 루트 스레드의 id라서 id를 먼저 쓴다
-      return {
-        id: p.id || p.session_id || '',
-        cwd: p.cwd || '',
-        originator: p.originator || '',
-        subagent: isSubagent(p),
-        parent: p.parent_thread_id || '',
-      };
+      fd = fs.openSync(file, 'r');
+      const chunk = Buffer.allocUnsafe(Math.min(HEADER_CHUNK_BYTES, limit - offset));
+      while (offset < limit) {
+        const n = fs.readSync(fd, chunk, 0, Math.min(chunk.length, limit - offset), offset);
+        if (!n) break;
+        const newline = chunk.subarray(0, n).indexOf(10);
+        if (newline >= 0) {
+          const end = offset + newline;
+          const text = offset ? this.readRange(file, 0, end) : chunk.toString('utf8', 0, newline);
+          const obj = JSON.parse(text);
+          if (obj?.type !== 'session_meta' || !obj.payload) return { reason: 'invalid_metadata' };
+          const p = obj.payload;
+          return {
+            id: p.id || p.session_id || '',
+            cwd: p.cwd || '',
+            originator: p.originator || '',
+            subagent: isSubagent(p),
+            parent: p.parent_thread_id || '',
+            headerEnd: end + 1,
+          };
+        }
+        offset += n;
+      }
+      return offset < MAX_HEADER_BYTES ? { pending: true, scanned: offset } : { reason: 'metadata_too_large' };
     } catch (e) {
-      return null;
+      return { reason: 'invalid_metadata' };
+    } finally {
+      if (fd !== undefined) fs.closeSync(fd);
     }
   }
 

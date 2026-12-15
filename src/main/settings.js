@@ -10,8 +10,8 @@ class Settings {
     this.dock = dock;
     this.win = null;
 
-    ipcMain.on('open-settings', (event) => {
-      if (event.sender === this.dock.win?.webContents) this.open();
+    ipcMain.on('open-settings', (event, anchor) => {
+      if (event.sender === this.dock.win?.webContents) this.open(anchor);
     });
     ipcMain.handle('settings-get', (event) => {
       this.checkSender(event);
@@ -58,7 +58,7 @@ class Settings {
     };
   }
 
-  open() {
+  open(anchor) {
     diag.log('interaction', 'settings opened', { reused: !!this.win && !this.win.isDestroyed() });
     if (this.win && !this.win.isDestroyed()) {
       this.win.show();
@@ -70,13 +70,17 @@ class Settings {
     const width = 360;
     const height = 380;
     const clamp = (value, min, max) => Math.max(min, Math.min(value, max));
+    const rect = anchor && [anchor.left, anchor.right, anchor.top].every(Number.isFinite) ? anchor :
+      { left: dockBounds.width, right: dockBounds.width, top: this.cfg.get('ctrlY') || 14 };
+    const left = dockBounds.x + Math.round(rect.left) - width - 12;
+    const right = dockBounds.x + Math.round(rect.right) + 12;
     const win = new BrowserWindow({
       title: 'CC Notify 설정',
       show: false,
       width,
       height,
-      x: clamp(dockBounds.x - width - 12, wa.x, wa.x + wa.width - width),
-      y: clamp(dockBounds.y + (this.cfg.get('ctrlY') || 14), wa.y, wa.y + wa.height - height),
+      x: clamp(left >= wa.x ? left : right, wa.x, wa.x + wa.width - width),
+      y: clamp(dockBounds.y + Math.round(rect.top), wa.y, wa.y + wa.height - height),
       resizable: false,
       minimizable: false,
       maximizable: false,

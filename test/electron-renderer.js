@@ -1,6 +1,12 @@
-const { app, BrowserWindow } = require('electron');
+const { app, BrowserWindow, ipcMain } = require('electron');
 const assert = require('node:assert/strict');
 const path = require('path');
+const fs = require('fs');
+const os = require('os');
+const diag = require('../src/main/diag');
+const userData = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-notify-renderer-'));
+app.setPath('userData', userData);
+app.on('will-quit', () => fs.rmSync(userData, { recursive: true, force: true }));
 
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -45,6 +51,12 @@ async function snapshot(win) {
 }
 
 app.whenReady().then(async () => {
+  diag.init();
+  fs.writeFileSync(diag.path(), 'x'.repeat(512 * 1024));
+  diag.log('test', 'rotation checked', { marker: 'retained' });
+  assert.equal(fs.statSync(diag.path() + '.1').size, 512 * 1024, 'full log is rotated');
+  assert.ok(fs.readFileSync(diag.path(), 'utf8').includes('rotation checked'), 'logging continues after rotation');
+  ipcMain.on('diag', (_event, tag, event, data) => diag.log(tag, event, data));
   const errors = [];
   const win = new BrowserWindow({
     show: false,
@@ -54,6 +66,60 @@ app.whenReady().then(async () => {
   });
   win.webContents.on('console-message', (_event, _level, message) => errors.push(message));
   await win.loadFile(path.join(__dirname, '..', 'src', 'renderer', 'dock', 'dock.html'));
+
+  const named = [
+    { ...card('codex:conversation-one', 100, true, '작업 완료'), name: 'DEMO',
+      threadTitle: '카드 중복 생성 오류 수정', kind: 'done' },
+    { ...card('codex:conversation-two', 150), name: 'DEMO',
+      threadTitle: '설정 화면과 사용량 표시 개선 작업의 긴 대화 제목 확인' },
+  ];
+  win.webContents.send('state', state(named));
+  await win.webContents.executeJavaScript(`document.getElementById('toggle').click()`);
+  await wait(450);
+  const titleInfo = await win.webContents.executeJavaScript(`
+    [...document.querySelectorAll('.card')].map((el) => {
+      const name = el.querySelector('.name');
+      const title = el.querySelector('.thread-title');
+      return { name: name.textContent, title: title.textContent, tooltip: title.title,
+        titleTop: title.getBoundingClientRect().top, nameBottom: name.getBoundingClientRect().bottom,
+        titleHeight: title.offsetHeight, titleLineHeight: parseFloat(getComputedStyle(title).lineHeight),
+        width: el.offsetWidth, height: el.offsetHeight, top: el.offsetTop,
+        scrollWidth: el.scrollWidth, clientWidth: el.clientWidth };
+    })
+  `);
+  assert.deepEqual(titleInfo.map((c) => c.name), ['DEMO', 'DEMO'], 'directory remains the primary card name');
+  assert.deepEqual(titleInfo.map((c) => c.title), named.map((c) => c.threadTitle));
+  for (const c of titleInfo) {
+    assert.equal(c.tooltip, c.title, 'full conversation title is available on hover');
+    assert.ok(c.titleTop >= c.nameBottom, 'conversation title appears below the directory');
+    assert.ok(c.titleHeight <= c.titleLineHeight * 2 + 1, 'long title uses at most two lines');
+    assert.ok(c.width <= 248 && c.scrollWidth <= c.clientWidth, 'title stays within the card');
+  }
+  assert.ok(titleInfo[1].top >= titleInfo[0].top + titleInfo[0].height + 6, 'titled cards do not overlap');
+  if (process.env.CC_NOTIFY_SCREENSHOT) {
+    fs.writeFileSync(process.env.CC_NOTIFY_SCREENSHOT, (await win.webContents.capturePage()).toPNG());
+  }
+  const focused = [];
+  const onFocus = (_event, key) => focused.push(key);
+  ipcMain.on('focus', onFocus);
+  const clickPoint = await win.webContents.executeJavaScript(`(() => {
+    const r = document.querySelector('.thread-title').getBoundingClientRect();
+    return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+  })()`);
+  win.webContents.sendInputEvent({ type: 'mouseDown', ...clickPoint, button: 'left', clickCount: 1 });
+  win.webContents.sendInputEvent({ type: 'mouseUp', ...clickPoint, button: 'left', clickCount: 1 });
+  await wait(80);
+  ipcMain.removeListener('focus', onFocus);
+  assert.deepEqual(focused, [named[0].key], 'clicking a conversation title targets that card');
+  win.webContents.send('state', state([{ ...named[0], threadTitle: '카드 중복 수정 완료' }, named[1]]));
+  await wait(80);
+  const renamed = await win.webContents.executeJavaScript(`
+    [...document.querySelectorAll('.thread-title')].map((el) => el.textContent)
+  `);
+  assert.deepEqual(renamed, ['카드 중복 수정 완료', named[1].threadTitle], 'title update preserves two independent cards');
+  await win.webContents.executeJavaScript(`document.getElementById('toggle').click()`);
+  win.webContents.send('state', state([]));
+  await wait(450);
 
   const first = card('codex:alpha', 100);
   const second = card('beta', 140);
@@ -158,7 +224,6 @@ app.whenReady().then(async () => {
   // 컨트롤 패널 드래그: 카드처럼 잡고 끌어 세로 위치를 옮길 수 있고, 놓으면
   // 위치가 main에 저장 요청되며 패널에 덮이는 카드는 아래로 밀린다.
   // 실제 입력 이벤트(sendInputEvent)로 mousedown, mousemove, mouseup을 보낸다
-  const { ipcMain } = require('electron');
   const savedCtrlY = [];
   const savedCardY = [];
   ipcMain.on('set-ctrl-y', (_e, y) => savedCtrlY.push(y));
@@ -314,7 +379,7 @@ app.whenReady().then(async () => {
     assert.ok(!overlap, 'layout keeps cards clear of the panel: ' + JSON.stringify({ c, cr }));
   }
 
-  // 접힌 띠: 세션(S), Fable 주간(F), Codex 주간(C)이 각각 [머리글자 %]와
+  // 접힌 띠에 세션(5h), Fable 주간(F), Codex 주간(C)의 사용률과
   // 남은 시간 두 줄로 쌓이고, 띠 폭(26px)은 넓어지지 않는다
   const day = 86400e3;
   const usage3 = [
@@ -332,7 +397,7 @@ app.whenReady().then(async () => {
                width: t.scrollWidth, toggle: document.getElementById('toggle').offsetWidth };
     })()
   `);
-  assert.deepEqual(stripInfo.rows.map((r) => r[0]), ['S40%', 'F12%', 'C55%'], 'strip stacks session, Fable, Codex: ' + JSON.stringify(stripInfo));
+  assert.deepEqual(stripInfo.rows.map((r) => r[0]), ['5h40%', 'F12%', 'C55%'], 'strip stacks session, Fable, Codex: ' + JSON.stringify(stripInfo));
   assert.ok(/^\d+m$|^\d+h\d+m$/.test(stripInfo.rows[0][1]), 'session shows time left: ' + stripInfo.rows[0][1]);
   assert.equal(stripInfo.rows[1][1], '2d5h', 'Fable shows days and hours left');
   assert.equal(stripInfo.rows[2][1], '3d2h', 'Codex weekly shows days and hours left');
@@ -342,7 +407,7 @@ app.whenReady().then(async () => {
   win.webContents.send('state', { cards: [card('codex:alpha', 100), second], ctrlY: 300, opacity: 1, usage: usage3.slice(0, 2), usagePulse: 2 });
   await wait(80);
   const stripOnly = await win.webContents.executeJavaScript(`[...document.getElementById('tPct').children].map((e) => e.children[0].textContent)`);
-  assert.deepEqual(stripOnly, ['S40%'], 'without model and Codex entries only the session shows');
+  assert.deepEqual(stripOnly, ['5h40%'], 'without model and Codex entries only the session shows');
 
   // 카드를 창 아래 밖에 놓으면 창 안으로 돌아온다 (위쪽과 같은 규칙)
   cards = await snapshot(win);
@@ -386,6 +451,29 @@ app.whenReady().then(async () => {
   top0 = await ctrlRect();
   assert.equal(top0.top, 14, 'panel lands at the top margin');
   assert.ok(Math.abs(topCard.top - (14 + top0.height + 6)) < 1, 'top card is saved right below the panel: ' + JSON.stringify({ topCard, top0 }));
+
+  await win.webContents.executeJavaScript(`window.dispatchEvent(new ErrorEvent('error', {
+    error: new TypeError('__PRIVATE_LOG_TEST__'), filename: 'dock.html', lineno: 42, colno: 7
+  }))`);
+  await wait(80);
+  const overflowing = Array.from({ length: 20 }, (_, i) => card('codex:overflow-' + i, 100 + i * 50));
+  win.webContents.send('state', state(overflowing));
+  await wait(400);
+  const issueCount = () => fs.readFileSync(diag.path(), 'utf8').split('\n').filter((line) => line.includes('[layout] bounds issue ')).length;
+  const detectedIssues = issueCount();
+  assert.ok(detectedIssues > 0, 'cards exceeding the screen produce a layout diagnostic');
+  win.webContents.send('state', state(overflowing));
+  await wait(400);
+  assert.equal(issueCount(), detectedIssues, 'unchanged layout problems are not logged every render');
+  win.webContents.send('state', state([]));
+  await wait(100);
+  const diagnosticLog = fs.readFileSync(diag.path(), 'utf8');
+  for (const marker of ['cards rendered', 'title rendered', 'focus requested', 'drag started', 'drag dropped', 'toggle', '[renderer] error']) {
+    assert.ok(diagnosticLog.includes(marker), 'interaction is persisted: ' + marker);
+  }
+  assert.ok(diagnosticLog.includes('"key":"codex:conversation-one"'), 'click log identifies its card');
+  assert.equal(diagnosticLog.includes('__PRIVATE_LOG_TEST__'), false, 'renderer error text is omitted from persistent logs');
+  assert.ok(diagnosticLog.includes('[layout] recovered '), 'resolved layout problems are recorded');
 
   win.destroy();
   app.quit();

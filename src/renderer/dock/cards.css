@@ -1,0 +1,109 @@
+/* 창 바깥에 숨기는 폭은 기존 11px. 왼쪽에는 오른쪽과 대칭으로 배치한다. */
+#ctrl[data-side="left"] {
+  --offset: -203px;
+  left: -11px;
+  right: auto;
+  flex-direction: row-reverse;
+}
+#ctrl[data-side="left"] #ctrlBody { padding-inline: 23px 12px; }
+#ctrl[data-side="left"] #toggle { border-right: 0; border-left: 1px solid var(--line); border-radius: 0 11px 11px 0; }
+#ctrl[data-side="float"] #ctrlBody { padding-right: 12px; }
+#ctrl[data-side="float"], #ctrl.free-drag,
+.card[data-side="float"], .card.free-drag {
+  right: auto;
+  transform: translateX(0);
+  animation: none;
+}
+.card {
+  color: var(--ink);
+  background: var(--paper);
+  border-color: var(--line);
+  box-shadow: var(--shadow);
+  cursor: pointer;
+  min-width: 104px;
+  padding: 11px 25px 11px 27px;
+  border-radius: 11px;
+}
+.card.waiting { background: var(--paper); border-color: var(--line); }
+.card .name, .card .thread-title { text-align: left; }
+.card .name { font-size: 12px; line-height: 16px; letter-spacing: -.15px; }
+.card .thread-title { color: var(--sub); font-size: 11px; line-height: 15px; }
+.card .err { color: var(--crit); }
+.card .msg { font-size: 11px; line-height: 15px; }
+.card .desc { font-size: 10px; }
+.card.alert { background: light-dark(#fff5df, #392e21); border-color: light-dark(#dfa858,#c49356); }
+.card.alert .msg, .card.alert .desc { color: var(--warn); }
+.card.alert .msg { max-height: 31px; }
+.card.alert .desc { max-height: 14px; }
+.card.alert.input { background: light-dark(#eaf3ff, #202e43); border-color: light-dark(#85b5ec,#719eda); }
+.card.alert.input .msg, .card.alert.input .desc { color: var(--blue); }
+.card.alert.done { background: light-dark(#e4f6ef,#1b352f); border-color: light-dark(#70b7a1,#6fb6a5); }
+.card.alert.done .msg, .card.alert.done .desc { color: var(--codex); }
+.card.alert .x { color: var(--sub); background: var(--track); }
+.card.alert.target { box-shadow: var(--shadow), 0 0 11px color-mix(in srgb, var(--warn) 24%, transparent); }
+.card.alert.input.target { box-shadow: var(--shadow), 0 0 11px color-mix(in srgb, var(--blue) 24%, transparent); }
+.card.alert.done.target { box-shadow: var(--shadow), 0 0 11px color-mix(in srgb, var(--codex) 24%, transparent); }
+.card.working {
+  --glow: light-dark(#7857d6, #b9a4ff);
+  background: color-mix(in srgb, var(--glow) 6%, var(--paper));
+  border-color: color-mix(in srgb, var(--glow) 52%, var(--line));
+}
+.card.working::before {
+  border-radius: inherit;
+  background: color-mix(in srgb, var(--glow) 12%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--glow) 45%, transparent),
+              0 0 12px 1px color-mix(in srgb, var(--glow) 32%, transparent);
+  animation: breathe 2.8s ease-in-out infinite;
+}
+.card .spin { border-color: color-mix(in srgb, var(--glow) 26%, transparent); border-top-color: var(--glow); }
+.card:not(.working)::after {
+  position: absolute;
+  left: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  content: '✳';
+  width: 14px;
+  font-size: 13px;
+  font-weight: 650;
+  text-align: center;
+  color: var(--claude);
+  pointer-events: none;
+}
+.card.codex:not(.working)::after { content: '›_'; color: var(--codex); font: 700 11px monospace; }
+.card.alert:not(.working)::after { content: '!'; color: var(--warn); font: 700 13px -apple-system,sans-serif; }
+.card.alert.done:not(.working)::after { content: '✓'; color: var(--codex); }
+.card.alert.input:not(.working)::after { content: '?'; color: var(--blue); }
+.card[data-side="left"] {
+  left: -11px;
+  right: auto;
+  padding-inline: 25px 27px;
+}
+.card[data-side="left"]:not(.out,.free-drag) { transform: translateX(calc(-1 * var(--peek-x))); }
+.card.codex[data-side="left"] { border-radius: 10px 22px 22px 10px; padding-right: 32px; }
+.card[data-side="left"] .spin { left: auto; right: 6px; }
+.card[data-side="left"]::after { left: auto; right: 4px; }
+.card[data-side="left"] .x { left: 15px; right: auto; }
+.card[data-side="float"] { padding-right: 20px; }
+.card[data-side="float"] .x { right: 4px; }
+.card[data-side="float"].done.folded-done:not(:hover) .msg,
+.card[data-side="float"].done.folded-done:not(:hover) .desc,
+.card[data-side="float"].done.folded-done:not(:hover) .thread-title { display: none; }
+.card[data-side="float"].done.folded-done:not(:hover) { width: max-content; }
+.card.alert.out { z-index: 6; }
+.card.preview { z-index: 7; }
+#ctrl:hover { z-index: 8; }
+.card.dragging, #ctrl.dragging { cursor: grabbing; transition: none; z-index: 20; }
+.card.dragging, #ctrl.dragging, .card.alert:not(.out), .card.done.folded-done,
+#ctrl.out.boing[data-side="float"], .card.alert[data-side="float"]:not(.dragging) { animation: none; }
+.card[data-side="left"].alert.out:not(.dragging,.folded-done),
+#ctrl[data-side="left"].out.boing { animation-name: pop-left; }
+.card.alert.done.out:not(.dragging,.folded-done) { animation-iteration-count: 1; }
+@keyframes pop-left {
+  0%, 18%, 34%, 100% { transform: translateX(0); }
+  9% { transform: translateX(15px); }
+  24% { transform: translateX(5px); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .card, .card *, .card::before, #ctrl, #ctrl * { animation: none !important; transition: none !important; }
+  .card.working::before { opacity: .55; }
+}

@@ -1,0 +1,101 @@
+:root {
+  color-scheme: light dark;
+  --paper: light-dark(#fdfdff, #23252e);
+  --ink: light-dark(#1c2635, #eff1f5);
+  --sub: light-dark(#5a6674, #b9c3cf);
+  --line: light-dark(#dbe0e6, #414551);
+  --track: light-dark(#e9ecf1, #3c424b);
+  --claude: light-dark(#bd512c, #f5a882);
+  --codex: light-dark(#117667, #77d5c1);
+  --blue: light-dark(#315fa7, #97baff);
+  --warn: light-dark(#99500f, #f9b967);
+  --crit: light-dark(#bc3e2f, #ff9588);
+  --shadow: 0 4px 15px -5px rgb(18 26 45 / 24%), 0 1px 3px rgb(18 26 45 / 10%);
+}
+#ctrl {
+  --offset: 203px;
+  position: absolute;
+  top: 14px;
+  right: -11px;
+  width: 240px;
+  display: flex;
+  align-items: stretch;
+  box-sizing: border-box;
+  color: var(--ink);
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  box-shadow: var(--shadow);
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  transform: translateX(var(--offset));
+  transition: transform .22s ease, top .25s ease;
+  z-index: 5;
+}
+#ctrl.out { transform: translateX(0); }
+#ctrl.out.boing { animation: boing 3s 2; transform-origin: right center; }
+#ctrl.dragging {
+  transition: none;
+  border-color: var(--sub);
+  box-shadow: var(--shadow);
+  z-index: 10;
+}
+#toggle {
+  flex: 0 0 26px;
+  width: 26px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  overflow: hidden;
+  gap: 7px;
+  padding: 7px 0;
+  border-right: 1px solid var(--line);
+  border-radius: 11px 0 0 11px;
+  color: var(--sub);
+  cursor: pointer;
+}
+#toggle:hover, #ctrl button:hover { background: var(--track); }
+#tArrow { font-size: 16px; line-height: .85; }
+#tPct { display: flex; flex-direction: column; align-items: center; gap: 9px; }
+#tPct:empty { display: none; }
+#tPct > span { display: grid; justify-items: center; line-height: 1.25; gap: 1px; }
+.tRow { display: grid; font-size: 9px; font-weight: 680; color: var(--ink); text-align: center; }
+.tLab { font-size: 10px; color: var(--claude); }
+.codex .tLab { color: var(--codex); }
+.tLeft { white-space: nowrap; font-size: 8px; letter-spacing: -.4px; }
+#tPct .old { opacity: .67; }
+#tPct .warn .tRow, #ctrl.usageWarn #tArrow { color: var(--crit); }
+#ctrlBody { flex: 1; min-width: 0; display: flex; flex-direction: column; padding: 9px 23px 9px 12px; gap: 7px; }
+#usage { display: flex; flex-direction: column; gap: 6px; }
+#usage:empty { display: none; }
+.uHead, .uReset, #ctrlTools, .uRow, #gemini { display: flex; align-items: center; gap: 6px; }
+.uHead, .uReset, #gemini { justify-content: space-between; }
+.uHead { --brand: var(--claude); font-weight: 680; font-size: 12px; color: var(--brand); }
+.uHead[data-brand="codex"] { --brand: var(--codex); }
+.uHead:not(:first-child), #ctrlTools { border-top: 1px solid var(--line); padding-top: 7px; }
+.uHead small, .uHead button, #gemini span { color: var(--sub); font-size: 10px; font-weight: 450; }
+.uNotice { color: var(--sub); font-size: 10px; }
+.uRow { --brand: var(--claude); }
+.uRow[data-brand="codex"] { --brand: var(--codex); }
+.uRow.warn { --brand: var(--warn); }
+.uRow.crit { --brand: var(--crit); }
+.uRow.old, .uRow.old .uPct { color: var(--sub); }
+.uRow.old .uFill { opacity: .48; }
+.uLabel { max-width: 72px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.uBar { flex: 1; background: var(--track); border-radius: 4px; height: 4px; overflow: hidden; }
+.uFill { height: 100%; background: var(--brand); border-radius: inherit; }
+.uPct { min-width: 31px; text-align: right; font-weight: 650; }
+.uRow.warn .uPct, .uRow.crit .uPct { color: var(--brand); }
+.uReset { font-size: 10px; line-height: 1.35; color: var(--sub); white-space: nowrap; margin-top: -4px; }
+.uReset .when { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.uReset .left { flex-shrink: 0; }
+#ctrl button { border: none; font-family: inherit; padding: 2px; color: inherit; background: transparent; cursor: pointer; border-radius: 5px; }
+#ctrl .uHead button { font-size: 10px; color: var(--blue); }
+#ctrl .uHead button.problem { color: var(--warn); }
+#ctrl #gemini { color: var(--blue); font-size: 11px; font-weight: 650; padding: 3px 0; }
+#ctrl #settings { width: 22px; height: 22px; display: grid; place-items: center; color: var(--sub); }
+#ctrl button:focus-visible, #op:focus-visible { outline: 2px solid var(--blue); }
+#ctrlTools { min-height: 20px; color: var(--sub); font-size: 10px; }
+#op { min-width: 0; flex: 1; height: 16px; margin: 0; accent-color: var(--codex); }
+#opValue { min-width: 25px; text-align: right; }
